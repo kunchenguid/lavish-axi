@@ -102,7 +102,7 @@ export const POLL_KEEP_ALIVE_RULES = Object.freeze([
   "Keeping the listener alive across agent sessions: a poll lives and dies with the agent session that started it, so a closed or restarted session leaves open pages without a listener while their notes stay queued.",
   "When a session is reopened, run `lavish-axi sessions` (read-only, `--json` for tools; it never starts the server or consumes notes) and restart each open page that has no owner with `lavish-axi poll <html-file> --owner <label> --takeover`, as a harness-native tracked background command so a note wakes you. Queued notes are delivered by the new poll.",
   "Skip sessions with status ended, above all those with ended_by user.",
-  "README shows how to automate this with agent hooks.",
+  "README shows how to automate this with agent hooks; https://github.com/lucas-saldanha-werneck/lavish-keeper is an example implementation.",
 ]);
 export const POLL_SEND_AND_END_RULE =
   "`Send & End` ends the session. Its final feedback is still delivered once. After that response, polling stops, and the agent must not reopen the session uninvited.";
