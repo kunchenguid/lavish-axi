@@ -15,6 +15,7 @@ import { AxiError } from "axi-sdk-js";
 process.env.LAVISH_AXI_HOST = "127.0.0.1";
 process.env.LAVISH_AXI_LINK_HOST = "127.0.0.1";
 
+import { SessionStore } from "../src/session-store.js";
 import {
   collapseHomeDirectory,
   computeCopilotCliHookUpdate,
@@ -27,6 +28,7 @@ import {
   createOpenOutput,
   createPollOutput,
   createPlaybookOutput,
+  createSessionsOutput,
   createServerSpawnOptions,
   createShareOutput,
   createShareUnpublishOutput,
@@ -3744,4 +3746,88 @@ test("design output owns the library icon directive and the diagram playbook poi
   assert.match(diagram, /whiteboard_tooling\.library_icons/);
   assert.doesNotMatch(diagram, /%% lavish-icon/, "the syntax has one owner surface");
   assert.doesNotMatch(JSON.stringify(createHomeOutput({ bin: "lavish-axi", sessions: [] })), /lavish-icon|libraries/);
+});
+
+test("sessions output lists status, ended_by, queued notes, and the current listener owner", () => {
+  const output = createSessionsOutput({
+    sessions: [
+      { file: "/a.html", key: "/a.html", status: "open", pending_prompts: 2 },
+      { file: "/b.html", key: "/b.html", status: "feedback", pending_prompts: 0 },
+      { file: "/c.html", key: "/c.html", status: "ended", ended_by: "user", pending_prompts: 0 },
+      { file: "/d.html", key: "/d.html", status: "ended", pending_prompts: 0 },
+    ],
+    listeners: new Map([["/b.html", "claude-1"]]),
+  });
+
+  assert.deepEqual(output.sessions, [
+    { file: "/a.html", key: "/a.html", status: "open", ended_by: null, queued_notes: 2, owner: null },
+    { file: "/b.html", key: "/b.html", status: "open", ended_by: null, queued_notes: 0, owner: "claude-1" },
+    { file: "/c.html", key: "/c.html", status: "ended", ended_by: "user", queued_notes: 0, owner: null },
+    { file: "/d.html", key: "/d.html", status: "ended", ended_by: null, queued_notes: 0, owner: null },
+  ]);
+});
+
+test("sessions command is documented and keeps the listener alive guidance with one owner", () => {
+  assert.equal(normalizeArgv(["sessions", "--json"])[0], "sessions");
+  const help = getCommandHelp("sessions");
+  assert.match(help, /never starts the server/);
+  assert.match(help, /--json/);
+  for (const text of [getCommandHelp("poll"), getCommandHelp("poll", { agent: "codex" })]) {
+    assert.match(text, /Keeping the listener alive across agent sessions/);
+    assert.match(text, /poll <html-file> --owner <label> --takeover/);
+    assert.match(text, /Skip sessions with status ended/);
+  }
+});
+
+test("sessions command reads state read-only: no server is started and queued notes stay queued", async () => {
+  const dir = await mkdtemp(`${os.tmpdir()}/lavish-axi-sessions-test-`);
+  try {
+    const artifact = path.join(dir, "report.html");
+    await writeFile(artifact, "<h1>Hello</h1>", "utf8");
+    const store = new SessionStore(path.join(dir, "state.json"));
+    const open = await store.upsertSession(artifact, "http://127.0.0.1:1/session/x");
+    await store.queuePrompts(open.key, {
+      domSnapshot: 'uid=1 h1 "Hello"',
+      prompts: [{ uid: "", prompt: "Note", selector: "", tag: "message", text: "Freeform message" }],
+    });
+    const endedArtifact = path.join(dir, "old.html");
+    await writeFile(endedArtifact, "<h1>Old</h1>", "utf8");
+    const ended = await store.upsertSession(endedArtifact, "http://127.0.0.1:1/session/y");
+    await store.endSession(ended.key, "user");
+    const before = await readFile(path.join(dir, "state.json"), "utf8");
+
+    const result = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("../bin/lavish-axi.js", import.meta.url)), "sessions", "--json"],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        // A free port that nothing listens on: a command that tried to start a server would hang or fail.
+        env: { ...process.env, LAVISH_AXI_STATE_DIR: dir, LAVISH_AXI_TELEMETRY: "0", LAVISH_AXI_PORT: "1" },
+        encoding: "utf8",
+      },
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+    const listed = JSON.parse(result.stdout);
+    assert.deepEqual(
+      listed.map(({ file, status, ended_by, queued_notes, owner }) => ({
+        file,
+        status,
+        ended_by,
+        queued_notes,
+        owner,
+      })),
+      [
+        { file: await realpath(endedArtifact), status: "ended", ended_by: "user", queued_notes: 0, owner: null },
+        { file: await realpath(artifact), status: "open", ended_by: null, queued_notes: 1, owner: null },
+      ],
+    );
+    assert.ok(listed.every((entry) => typeof entry.key === "string" && entry.key.length > 0));
+    assert.equal(await readFile(path.join(dir, "state.json"), "utf8"), before, "state file is untouched");
+    assert.equal(existsSync(path.join(dir, "server.log")), false, "no server was spawned");
+    const after = await store.findByKey(open.key);
+    assert.equal(after.pending_prompts, 1, "queued notes are not consumed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
