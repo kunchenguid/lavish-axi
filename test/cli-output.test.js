@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +15,7 @@ import { AxiError } from "axi-sdk-js";
 process.env.LAVISH_AXI_HOST = "127.0.0.1";
 process.env.LAVISH_AXI_LINK_HOST = "127.0.0.1";
 
+import { stateId } from "../src/paths.js";
 import { SessionStore } from "../src/session-store.js";
 import {
   collapseHomeDirectory,
@@ -29,6 +30,7 @@ import {
   createPollOutput,
   createPlaybookOutput,
   createSessionsOutput,
+  listenersFromHealth,
   createServerSpawnOptions,
   createShareOutput,
   createShareUnpublishOutput,
@@ -3830,4 +3832,73 @@ test("sessions command reads state read-only: no server is started and queued no
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("sessions never rewrites an unmigrated state file", async () => {
+  const dir = await mkdtemp(`${os.tmpdir()}/lavish-axi-sessions-legacy-test-`);
+  try {
+    const artifact = path.join(dir, "legacy.html");
+    await writeFile(artifact, "<h1>Legacy</h1>", "utf8");
+    const file = await realpath(artifact);
+    // No delivery_seq key: readState() would migrate this record and persist it.
+    const legacy = {
+      sessions: {
+        legacykey: {
+          key: "legacykey",
+          file,
+          url: "http://127.0.0.1:1/session/legacy",
+          status: "open",
+          pending_prompts: 0,
+          prompts: [],
+          chat: [{ role: "user", text: "old note", prompt_id: "p1" }],
+        },
+      },
+    };
+    const statePath = path.join(dir, "state.json");
+    await writeFile(statePath, `${JSON.stringify(legacy)}`, "utf8");
+    const old = new Date(Date.now() - 3_600_000);
+    await utimes(statePath, old, old);
+    const before = await readFile(statePath, "utf8");
+    const beforeMtime = (await stat(statePath)).mtimeMs;
+
+    const listed = await new SessionStore(statePath).listSessions({ readOnly: true });
+    assert.equal(listed.length, 1);
+    assert.equal(await readFile(statePath, "utf8"), before, "state file bytes are untouched");
+    assert.equal((await stat(statePath)).mtimeMs, beforeMtime, "state file mtime is untouched");
+
+    const result = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("../bin/lavish-axi.js", import.meta.url)), "sessions", "--json"],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        env: { ...process.env, LAVISH_AXI_STATE_DIR: dir, LAVISH_AXI_TELEMETRY: "0", LAVISH_AXI_PORT: "1" },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout)[0].file, file);
+    assert.equal(await readFile(statePath, "utf8"), before, "the command leaves the state file untouched");
+    assert.equal((await stat(statePath)).mtimeMs, beforeMtime);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("sessions ignores listeners reported by another installation's server", () => {
+  const listeners = [{ key: "k1", label: "claude-1" }];
+  const own = listenersFromHealth({ app: "lavish-axi", state_id: stateId(), listeners });
+  assert.deepEqual([...own], [["k1", "claude-1"]]);
+  const foreign = listenersFromHealth({ app: "lavish-axi", state_id: `${stateId()}-other`, listeners });
+  assert.equal(foreign.size, 0, "a foreign installation's listener table is not ours");
+  assert.equal(listenersFromHealth({ app: "something-else", listeners }).size, 0);
+  assert.equal(listenersFromHealth(null).size, 0);
+});
+
+test("restart guidance reuses the wake-path rules instead of prescribing background for every harness", () => {
+  for (const agent of ["generic", "codex"]) {
+    const help = getCommandHelp("poll", { agent });
+    assert.match(help, /following the wake-path rules above/);
+    assert.doesNotMatch(help, /as a harness-native tracked background command so a note wakes you/);
+  }
+  assert.match(getCommandHelp("poll", { agent: "codex" }), /keep the poll attached to the active turn/);
 });

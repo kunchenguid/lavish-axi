@@ -90,9 +90,11 @@ export class SessionStore {
     return restored;
   }
 
-  async listSessions() {
+  async listSessions({ readOnly = false } = {}) {
     return this.runExclusive(async () => {
-      const state = await this.readState();
+      // `readOnly` never writes state.json: records are normalized in memory only, so an inspection
+      // command cannot persist a migration or a chat trim as a side effect.
+      const state = await this.readState({ persist: !readOnly });
       return Object.values(state.sessions).sort((a, b) => a.file.localeCompare(b.file));
     });
   }
@@ -782,7 +784,7 @@ export class SessionStore {
     return referenced;
   }
 
-  async readState() {
+  async readState({ persist = true } = {}) {
     try {
       const raw = await readFile(this.file, "utf8");
       const parsed = JSON.parse(raw);
@@ -803,7 +805,7 @@ export class SessionStore {
         session.chat_revision = normalizeRevision(session.chat_revision) + 1;
         changed = true;
       }
-      if (changed) await this.writeState(state);
+      if (changed && persist) await this.writeState(state);
       return state;
     } catch (error) {
       if (error && error.code === "ENOENT") {

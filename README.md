@@ -227,23 +227,7 @@ pnpm link
   A plain `lavish-axi <html-file>` after a user-initiated end refuses to reopen the browser and returns guidance instead; pass `--reopen` only when the user asks for further review or something important needs their visual attention.
   Agent-initiated ends keep reopening normally, same as before.
   `lavish-axi poll`'s `ended` response and the `feedback` response for the final batch before an end both carry `next_step` guidance telling the agent to stop polling and deliver remaining updates in chat instead of reopening.
-- **Keeping the listener alive across agent sessions** - A `lavish-axi poll` belongs to the agent session that started it. When that session closes (window closed, app quit, reboot) the listener disappears, and the reviewer's next note waits in the queue until a poll runs again.
-  Run the poll as a harness-native tracked background command, so a note wakes the agent; Lavish itself never launches or supervises the agent, and a detached `nohup` poller cannot wake an idle one.
-  After a session is closed and reopened, `lavish-axi sessions` (or `--json` for tools) lists each known session read-only with its `status`, `ended_by`, `queued_notes`, and current listener `owner`, and never starts the server or consumes notes. Restart every open page with `lavish-axi poll <html-file> --owner <label> --takeover`: takeover replaces a stale listener, and the queued notes are delivered by the new poll. Skip sessions with `status` `ended`, above all those with `ended_by` `user`.
-  In Claude Code, three hooks automate this: `PostToolUse` on Bash remembers the pages the agent opens, `SessionEnd` stops polls left behind, and `SessionStart` returns `additionalContext` asking the agent to restart a tracked background poll for each remembered page that is still open:
-
-  ```json
-  {
-    "hooks": {
-      "PostToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "remember-lavish-pages" }] }],
-      "SessionEnd": [{ "hooks": [{ "type": "command", "command": "stop-leftover-lavish-polls" }] }],
-      "SessionStart": [{ "hooks": [{ "type": "command", "command": "ask-agent-to-restart-polls" }] }]
-    }
-  }
-  ```
-
-  The three commands are yours to supply; [lavish-keeper](https://github.com/lucas-saldanha-werneck/lavish-keeper) is a working implementation of the trio.
-
+- **Keeping the listener alive across agent sessions** - A poll lives and dies with the agent session that started it; `lavish-axi sessions` lists known sessions read-only. The restart guidance is owned by `lavish-axi poll --help`.
 - **Precise targets** - Text annotations include selected text plus range anchors, and text selections carry those anchors only.
   Clicking an element inside a table also carries the cell's visible row and column names alongside the exact CSS locator, so filtered or sorted rows do not make feedback look misdirected.
   When merged cells make either name ambiguous, Lavish leaves that name out rather than guessing; an explicit `<th scope="row">` remains authoritative even when a `rowspan` makes the row's position ambiguous.

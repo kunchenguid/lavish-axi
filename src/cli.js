@@ -100,9 +100,9 @@ export const POLL_WAKE_PATH_RULES = Object.freeze([
 ]);
 export const POLL_KEEP_ALIVE_RULES = Object.freeze([
   "Keeping the listener alive across agent sessions: a poll lives and dies with the agent session that started it, so a closed or restarted session leaves open pages without a listener while their notes stay queued.",
-  "When a session is reopened, run `lavish-axi sessions` (read-only, `--json` for tools; it never starts the server or consumes notes) and restart each open page that has no owner with `lavish-axi poll <html-file> --owner <label> --takeover`, as a harness-native tracked background command so a note wakes you. Queued notes are delivered by the new poll.",
+  "When a session is reopened, run `lavish-axi sessions` (read-only, `--json` for tools; it never starts the server or consumes notes) and restart each open page that has no owner with `lavish-axi poll <html-file> --owner <label> --takeover`, following the wake-path rules above: foreground unless the harness has a tracked background facility guaranteed to resume you. Queued notes are delivered by the new poll.",
   "Skip sessions with status ended, above all those with ended_by user.",
-  "README shows how to automate this with agent hooks; https://github.com/lucas-saldanha-werneck/lavish-keeper is an example implementation.",
+  "Agent hooks can automate this; https://github.com/lucas-saldanha-werneck/lavish-keeper is an example implementation.",
 ]);
 export const POLL_SEND_AND_END_RULE =
   "`Send & End` ends the session. Its final feedback is still delivered once. After that response, polling stops, and the agent must not reopen the session uninvited.";
@@ -1752,6 +1752,14 @@ async function visibleSessions() {
 // Listener labels by session key, from a server that is already running. Probing never starts one.
 async function runningListeners() {
   const { health } = await findRunningServer(defaultPort());
+  return listenersFromHealth(health);
+}
+
+// Only this installation's server speaks for its own sessions: another installation on the same
+// port keys sessions by file path alone, so its listener table would pass for a local owner.
+export function listenersFromHealth(health) {
+  if (!health || health.app !== "lavish-axi") return new Map();
+  if (typeof health.state_id === "string" && health.state_id !== stateId()) return new Map();
   return new Map(
     Array.isArray(health?.listeners)
       ? health.listeners
@@ -1765,7 +1773,7 @@ async function runningListeners() {
 // running server's listener table. It never starts the server and never takes queued notes.
 async function sessionsCommand(args) {
   const store = new SessionStore(stateFile());
-  const sessions = await store.listSessions();
+  const sessions = await store.listSessions({ readOnly: true });
   const listeners = await runningListeners();
   const output = createSessionsOutput({ sessions, listeners });
   return args.includes("--json") ? JSON.stringify(output.sessions) : output;
