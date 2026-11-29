@@ -1434,3 +1434,36 @@ test("setDocumentMeta forwards null to restore, omits unset fields and drops non
     [{ title: null }, {}, {}],
   );
 });
+
+test("lavish.storage waits for the chrome's saved values, then reads and writes through it", async () => {
+  const sdk = bootSdk();
+  assert.ok(sdk.posted.some((entry) => entry.type === "lavish:storageRequest"));
+  let settled = false;
+  const pending = sdk.api.storage.getItem("theme").then((value) => {
+    settled = true;
+    return value;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false, "a read before the chrome answers waits instead of reporting nothing saved");
+
+  sdk.sendChromeMessage({ type: "lavish:storageEntries", entries: { theme: "light", bad: 7 }, max_bytes: 20 });
+  assert.equal(await pending, "light");
+  assert.equal(await sdk.api.storage.getItem("bad"), null);
+
+  await sdk.api.storage.setItem("theme", "dark");
+  assert.equal(await sdk.api.storage.getItem("theme"), "dark");
+  await sdk.api.storage.removeItem("theme");
+  assert.equal(await sdk.api.storage.getItem("theme"), null);
+  const writes = sdk.posted
+    .filter((entry) => entry.type === "lavish:storageSet")
+    .map((entry) => ({ name: entry.name, value: entry.value }));
+  assert.deepEqual(writes, [
+    { name: "theme", value: "dark" },
+    { name: "theme", value: null },
+  ]);
+
+  // 20 characters: "note" (4) plus 17 is one past the limit the chrome announced.
+  await assert.rejects(sdk.api.storage.setItem("note", "x".repeat(17)), /lavish\.storage is full/);
+  assert.equal(await sdk.api.storage.getItem("note"), null);
+  assert.equal(sdk.posted.filter((entry) => entry.type === "lavish:storageSet").length, 2);
+});

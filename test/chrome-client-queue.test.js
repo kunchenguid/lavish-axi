@@ -9443,3 +9443,42 @@ test("a window that is not the artifact frame cannot set the tab", async () => {
   }
   assert.equal(chrome.tab().title, "Plan \u00b7 Lavish");
 });
+
+test("artifact storage round-trips through the chrome's localStorage, per session and bounded", async () => {
+  const chrome = await createChromeHarness();
+  const entriesReply = () => {
+    chrome.sendFrameMessage({ type: "lavish:storageRequest" });
+    const reply = [...chrome.postedToFrame].reverse().find((message) => message.type === "lavish:storageEntries");
+    assert.ok(reply, "the chrome answered the storage request");
+    return JSON.parse(JSON.stringify(reply));
+  };
+
+  assert.deepEqual(entriesReply().entries, {});
+  // No load token: a storage message is answered for whichever document of this session asks.
+  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "theme", value: "light" });
+  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "__proto__", value: "kept" });
+  assert.deepEqual(entriesReply().entries, { theme: "light", ["__proto__"]: "kept" });
+  assert.equal(JSON.parse(chrome.localStore.get("lavish-axi:artifact-storage:abc")).theme, "light");
+
+  const limit = entriesReply().max_bytes;
+  assert.equal(limit, 16 * 1024);
+  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "big", value: "x".repeat(limit) });
+  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "count", value: 3 });
+  assert.deepEqual(Object.keys(entriesReply().entries).sort(), ["__proto__", "theme"]);
+
+  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "theme", value: null });
+  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "__proto__", value: null });
+  assert.deepEqual(entriesReply().entries, {});
+  assert.equal(chrome.localStore.has("lavish-axi:artifact-storage:abc"), false);
+
+  chrome.localStore.set("lavish-axi:artifact-storage:other", JSON.stringify({ theme: "dark" }));
+  assert.deepEqual(entriesReply().entries, {});
+});
+
+test("artifact storage answers with no saved settings when the browser refuses localStorage", async () => {
+  const chrome = await createChromeHarness({ localStorageThrows: true });
+  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "theme", value: "light" });
+  chrome.sendFrameMessage({ type: "lavish:storageRequest" });
+  const reply = [...chrome.postedToFrame].reverse().find((message) => message.type === "lavish:storageEntries");
+  assert.deepEqual(JSON.parse(JSON.stringify(reply.entries)), {});
+});

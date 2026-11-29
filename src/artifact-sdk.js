@@ -2553,6 +2553,56 @@ export function createArtifactSdk(
     postArtifactMessage("lavish:documentMeta", payload);
   }
 
+  // `lavish.storage`: a small key-value store that survives reloads. The sandboxed frame cannot use
+  // localStorage, so the chrome keeps the values and hands them over once per document.
+  let storageEntries = new Map();
+  let storageMaxBytes = 0;
+  /** @type {(value?: unknown) => void} */
+  let resolveStorageReady = () => {};
+  const storageReady = new Promise((resolve) => {
+    resolveStorageReady = resolve;
+  });
+  function receiveStorageEntries(entries, maxBytes) {
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) return;
+    storageEntries = new Map(Object.entries(entries).filter(([, value]) => typeof value === "string"));
+    storageMaxBytes = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : 0;
+    resolveStorageReady();
+  }
+  function storageBytes(entries) {
+    let bytes = 0;
+    for (const [name, value] of entries) bytes += name.length + value.length;
+    return bytes;
+  }
+  const storage = {
+    /** @param {string} name */
+    async getItem(name) {
+      await storageReady;
+      const value = storageEntries.get(String(name));
+      return value === undefined ? null : value;
+    },
+    /** @param {string} name @param {string} value */
+    async setItem(name, value) {
+      await storageReady;
+      const entryName = String(name);
+      const entryValue = String(value);
+      const next = new Map(storageEntries).set(entryName, entryValue);
+      if (storageMaxBytes && storageBytes(next) > storageMaxBytes) {
+        throw new Error("lavish.storage is full (" + storageMaxBytes + " characters)");
+      }
+      storageEntries = next;
+      postArtifactMessage("lavish:storageSet", { name: entryName, value: entryValue });
+    },
+    /** @param {string} name */
+    async removeItem(name) {
+      await storageReady;
+      const entryName = String(name);
+      storageEntries.delete(entryName);
+      postArtifactMessage("lavish:storageSet", { name: entryName, value: null });
+    },
+  };
+  if (parent === window) resolveStorageReady();
+  else postArtifactMessage("lavish:storageRequest");
+
   /** @type {Window & { lavish?: unknown }} */ (window).lavish = {
     queuePrompt,
     sendQueuedPrompts,
@@ -2561,6 +2611,7 @@ export function createArtifactSdk(
     setStatus: (message) => postArtifactMessage("lavish:status", { message: String(message) }),
     setDocumentMeta,
     snapshot,
+    storage,
   };
 
   window.addEventListener("message", (event) => {
@@ -2583,6 +2634,7 @@ export function createArtifactSdk(
       window.scrollTo(Number(msg.x) || 0, Number(msg.y) || 0);
     }
     if (msg.type === "lavish:restoreReviewState") restoreReviewState(msg.state);
+    if (msg.type === "lavish:storageEntries") receiveStorageEntries(msg.entries, msg.max_bytes);
     if (msg.type === "lavish:revealElement") revealElement(msg.selector);
     if (msg.type === "lavish:queuedAnchors") {
       queuedAnchorSelectors = new Set(Array.isArray(msg.selectors) ? msg.selectors.map(String) : []);

@@ -243,6 +243,8 @@ export function createDesignOutput() {
     },
     tab_meta:
       "Opt-in: a long-lived artifact can show live state on the background browser tab with `window.lavish?.setDocumentMeta?.({ title, icon })`; see the README.",
+    saved_settings:
+      "Reading `localStorage` throws inside Lavish's sandboxed frame, so save viewer settings such as a theme with `const store = window.lavish?.storage ?? localStorage; await store.setItem(name, value)` and read them back with `await store.getItem(name)` after `DOMContentLoaded`; see the README.",
     theme_usage: [
       'Default to `<html data-theme="luxury">` - it matches the Lavish look. Pick a different theme from the list below only when the user asked for one or the content clearly calls for it.',
       'Set a nested section theme with `<section data-theme="night">`.',

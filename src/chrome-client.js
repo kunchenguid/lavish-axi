@@ -16,6 +16,11 @@ const reviewStateStorageKey = "lavish-axi:review-state:" + key;
 // Drafts Lavish could not replay. The text outlives the draft that carried it, so the user can
 // still read and copy it after the anchor it was written against is gone for good.
 const retiredDraftStorageKey = "lavish-axi:retired-drafts:" + key;
+// Settings the artifact saves through `lavish.storage`. Its sandboxed frame has no storage of its
+// own, so they live in this page's localStorage, keyed per session and bounded so an artifact
+// cannot crowd out the chrome's own state.
+const artifactStorageKey = "lavish-axi:artifact-storage:" + key;
+const ARTIFACT_STORAGE_MAX_BYTES = 16 * 1024;
 /** @type {any[]} */
 const retiredDraftNodes = [];
 const internalQueueKeyField = "_lavishQueueKey";
@@ -380,6 +385,37 @@ function saveJsonState(storageKey, value) {
   } catch {
     // The in-memory state still works if browser storage is unavailable.
     return false;
+  }
+}
+
+/** @returns {Map<string, string>} */
+function loadArtifactStorage() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(artifactStorageKey) || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return new Map();
+    return new Map(Object.entries(parsed).filter(([, value]) => typeof value === "string"));
+  } catch {
+    return new Map();
+  }
+}
+
+function artifactStorageBytes(entries) {
+  let bytes = 0;
+  for (const [name, value] of entries) bytes += name.length + value.length;
+  return bytes;
+}
+
+function writeArtifactStorage(name, value) {
+  if (typeof name !== "string" || !name || (typeof value !== "string" && value !== null)) return;
+  const entries = loadArtifactStorage();
+  if (value === null) entries.delete(name);
+  else entries.set(name, value);
+  if (artifactStorageBytes(entries) > ARTIFACT_STORAGE_MAX_BYTES) return;
+  try {
+    if (entries.size) localStorage.setItem(artifactStorageKey, JSON.stringify(Object.fromEntries(entries)));
+    else localStorage.removeItem(artifactStorageKey);
+  } catch {
+    // The artifact keeps its in-memory copy if browser storage is unavailable.
   }
 }
 
@@ -4337,6 +4373,18 @@ window.addEventListener("message", (event) => {
   if (event.source !== frame.contentWindow) return;
 
   const msg = event.data || {};
+  if (msg.type === "lavish:storageRequest") {
+    postToFrame({
+      type: "lavish:storageEntries",
+      entries: Object.fromEntries(loadArtifactStorage()),
+      max_bytes: ARTIFACT_STORAGE_MAX_BYTES,
+    });
+    return;
+  }
+  if (msg.type === "lavish:storageSet") {
+    writeArtifactStorage(msg.name, msg.value);
+    return;
+  }
   const messageToken = String(msg.artifact_load_token || "");
   if (messageToken !== artifactLoadToken) {
     // A pass can be stamped by the load that just lost a token race. Ask the current artifact

@@ -197,7 +197,6 @@ export const PLAYBOOKS = [
       "Make each decision surface visible: what is being chosen, what the options mean, and what happens next.",
       "For a tracked batch, give every candidate item a short, stable, visible ID and let the reviewer select or disposition items with editable native controls.",
       "Keep reversible selection state local in the artifact until the user explicitly submits that question.",
-      "The sandboxed artifact cannot persist localStorage across reloads; keep important choices in the artifact itself or submit them as feedback before reloading.",
       "Pair each question with a Submit or Queue answer control that sends exactly one prompt for the final answer.",
       "Show selected state separately from queued state so the user trusts what will be sent back.",
     ],
