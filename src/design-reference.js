@@ -146,7 +146,7 @@ export const CROSS_REFERENCE_TIP_SNIPPET = `<style>
     content: attr(data-tip); display: none; position: fixed; z-index: 20;
     top: var(--tip-top, auto); bottom: var(--tip-bottom, 0.75rem); left: var(--tip-left, 0.75rem); right: var(--tip-right, auto);
     width: max-content; max-width: min(18rem, calc(100vw - 1.5rem)); padding: 0.4rem 0.55rem; border-radius: 6px;
-    background: #1f2937; color: #fff; font: 400 0.8125rem/1.35 system-ui, sans-serif; text-align: start;
+    background: #1f2937; color: #fff; font: 400 0.8125rem/1.35 system-ui, sans-serif; text-align: start; white-space: normal;
     pointer-events: none;
   }
   .tip:hover::after, .tip:focus::after { display: block; }
@@ -170,7 +170,10 @@ export const CROSS_REFERENCE_TIP_SNIPPET = `<style>
     const onTip = ({ target }) => target.closest?.(".tip") && placeTip(target.closest(".tip"));
     document.addEventListener("pointerover", onTip);
     document.addEventListener("focusin", onTip);
-    document.addEventListener("scroll", () => document.querySelectorAll(".tip:hover, .tip:focus").forEach(placeTip), true);
+    // Re-pin any open tooltip on scroll and resize.
+    const placeOpenTips = () => document.querySelectorAll(".tip:hover, .tip:focus").forEach(placeTip);
+    document.addEventListener("scroll", placeOpenTips, true);
+    window.addEventListener("resize", placeOpenTips);
   }
 </script>`;
 
