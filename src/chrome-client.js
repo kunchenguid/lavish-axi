@@ -4366,15 +4366,15 @@ window.addEventListener("message", (event) => {
   if (event.source !== frame.contentWindow) return;
 
   const msg = event.data || {};
-  if (msg.type === "lavish:storage") {
-    handleArtifactStorage(msg);
-    return;
-  }
   const messageToken = String(msg.artifact_load_token || "");
   if (messageToken !== artifactLoadToken) {
     // A pass can be stamped by the load that just lost a token race. Ask the current artifact
     // document to run the audit again instead of consuming the only pass for this cycle.
     if (msg.type === "lavish:layoutDiagnostics") postToFrame({ type: "lavish:requestLayoutDiagnostics" });
+    return;
+  }
+  if (msg.type === "lavish:storage") {
+    handleArtifactStorage(msg);
     return;
   }
   const messageSequence = ++artifactMessageSequence;

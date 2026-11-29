@@ -9445,12 +9445,17 @@ test("a window that is not the artifact frame cannot set the tab", async () => {
 });
 
 test("artifact storage answers each request only after the chrome's localStorage holds it", async () => {
-  const chrome = await createChromeHarness();
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  assert.ok(chrome.artifactLoadToken(), "the harness loaded the artifact with a load token");
   let next = 0;
   const request = (fields) => {
     const requestId = "doc:" + ++next;
-    // No load token: storage belongs to the session, so whichever document of it asks is answered.
-    chrome.sendFrameMessage({ type: "lavish:storage", request_id: requestId, ...fields });
+    chrome.sendFrameMessage({
+      type: "lavish:storage",
+      request_id: requestId,
+      artifact_load_token: chrome.artifactLoadToken(),
+      ...fields,
+    });
     const reply = chrome.postedToFrame.find((message) => message.request_id === requestId);
     assert.ok(reply, "the chrome answered the storage request");
     assert.equal(reply.type, "lavish:storageResult");
@@ -9478,11 +9483,43 @@ test("artifact storage answers each request only after the chrome's localStorage
 
   chrome.localStore.set("lavish-axi:artifact-storage:other:mode", "dark");
   assert.deepEqual(request({ op: "get", name: "mode" }), { ok: true, value: null });
+
+  // A page the frame navigated to does not know the load token, so it can neither read nor write.
+  const before = chrome.postedToFrame.length;
+  for (const artifact_load_token of [undefined, "foreign-token"]) {
+    chrome.sendFrameMessage({
+      type: "lavish:storage",
+      request_id: "foreign:get",
+      op: "get",
+      name: "density",
+      artifact_load_token,
+    });
+    chrome.sendFrameMessage({
+      type: "lavish:storage",
+      request_id: "foreign:set",
+      op: "set",
+      name: "x",
+      value: "y",
+      artifact_load_token,
+    });
+  }
+  assert.equal(
+    chrome.postedToFrame.slice(before).some((message) => message.type === "lavish:storageResult"),
+    false,
+  );
+  assert.equal(chrome.localStore.has("lavish-axi:artifact-storage:abc:x"), false);
 });
 
 test("artifact storage reports a refused localStorage to the artifact instead of claiming success", async () => {
-  const chrome = await createChromeHarness({ localStorageThrows: true });
-  chrome.sendFrameMessage({ type: "lavish:storage", request_id: "doc:1", op: "set", name: "theme", value: "light" });
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html", localStorageThrows: true });
+  chrome.sendFrameMessage({
+    type: "lavish:storage",
+    request_id: "doc:1",
+    op: "set",
+    name: "theme",
+    value: "light",
+    artifact_load_token: chrome.artifactLoadToken(),
+  });
   const reply = chrome.postedToFrame.find((message) => message.request_id === "doc:1");
   assert.equal(reply.ok, false);
   assert.match(reply.error, /storage disabled/);

@@ -1476,3 +1476,17 @@ test("lavish.storage settles each call from the chrome's answer to that exact re
   answer({ ok: true, value: null });
   assert.equal(await removal, undefined);
 });
+
+test("lavish.storage rejects a call the chrome never answers instead of hanging", async () => {
+  const sdk = bootSdk();
+  const read = sdk.api.storage.getItem("theme");
+  sdk.runTimersOf(5000);
+  await assert.rejects(read, /no answer from Lavish/);
+
+  const answered = sdk.api.storage.getItem("theme");
+  const request = sdk.posted.filter((entry) => entry.type === "lavish:storage").at(-1);
+  sdk.sendChromeMessage({ type: "lavish:storageResult", request_id: request.request_id, ok: true, value: "light" });
+  assert.equal(await answered, "light");
+  sdk.runTimersOf(5000);
+  assert.equal(await answered, "light");
+});
