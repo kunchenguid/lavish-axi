@@ -138,6 +138,45 @@ export const LAYOUT_SAFETY_CSS_SNIPPET = `<style>
   }
 </style>`;
 
+// Phones never show `title`, and a tap only reaches `:focus` on a focusable element. Tips stay
+// `display: none` when idle and `position: fixed` when open: neither then widens the page or a scroll box.
+export const CROSS_REFERENCE_TIP_SNIPPET = `<style>
+  .tip { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }
+  .tip::after {
+    content: attr(data-tip); display: none; position: fixed; z-index: 20;
+    top: var(--tip-top, auto); bottom: var(--tip-bottom, 0.75rem); left: var(--tip-left, 0.75rem); right: var(--tip-right, auto);
+    width: max-content; max-width: min(18rem, calc(100vw - 1.5rem)); padding: 0.4rem 0.55rem; border-radius: 6px;
+    background: #1f2937; color: #fff; font: 400 0.8125rem/1.35 system-ui, sans-serif; text-align: start; white-space: normal;
+    pointer-events: none;
+  }
+  .tip:hover::after, .tip:focus::after { display: block; }
+  @media (max-width: 640px) {
+    .tip::after { left: 0.75rem; right: 0.75rem; width: auto; max-width: none; }
+  }
+</style>
+<script>
+  {
+    // Pin the tooltip under the reference (over it near the bottom), opening leftward in the right half.
+    const placeTip = (tip) => {
+      const box = tip.getBoundingClientRect();
+      const { clientWidth: width, clientHeight: height } = document.documentElement;
+      const up = box.bottom > height * 0.7;
+      const end = box.left > width / 2;
+      tip.style.setProperty("--tip-top", up ? "auto" : \`\${box.bottom + 4}px\`);
+      tip.style.setProperty("--tip-bottom", up ? \`\${height - box.top + 4}px\` : "auto");
+      tip.style.setProperty("--tip-left", end ? "auto" : \`\${box.left}px\`);
+      tip.style.setProperty("--tip-right", end ? \`\${width - box.right}px\` : "auto");
+    };
+    const onTip = ({ target }) => target.closest?.(".tip") && placeTip(target.closest(".tip"));
+    document.addEventListener("pointerover", onTip);
+    document.addEventListener("focusin", onTip);
+    // Re-pin any open tooltip on scroll and resize.
+    const placeOpenTips = () => document.querySelectorAll(".tip:hover, .tip:focus").forEach(placeTip);
+    document.addEventListener("scroll", placeOpenTips, true);
+    window.addEventListener("resize", placeOpenTips);
+  }
+</script>`;
+
 // The agent already knows what it changed answering the last round of feedback,
 // so it says so rather than making Lavish diff two renders. Both attributes are
 // ordinary artifact content: they survive export and opening the file directly.
@@ -240,6 +279,12 @@ export function createDesignOutput() {
         "Opt-in only: on a regeneration that answers the reviewer's feedback, declare what you changed so the browser can show a Revisions legend. Skip it on a first draft, and skip it when you rewrote the whole artifact - a legend that marks everything says nothing.",
       registry_snippet: REVISION_REGISTRY_SNIPPET,
       how: 'Append one entry per round to the `data-lavish-revisions` JSON (oldest first, stable `id`s), and put `data-lavish-revision="<id>"` on each block you actually edited or added. Lavish reads them and never restyles the page, so the saved file looks the same opened directly.',
+    },
+    cross_references: {
+      use_when:
+        "The page cites a short ID that points elsewhere in it or in your earlier work (a finding, decision, step, or section such as S1, D.3, or 5.7). A reader cannot tell what a bare ID means without scrolling.",
+      snippet: CROSS_REFERENCE_TIP_SNIPPET,
+      how: 'Give each reference a one-sentence description: `<abbr class="tip" tabindex="0" data-tip="What S1 is, in one sentence." aria-label="S1: What S1 is, in one sentence.">S1</abbr>`, and paste the snippet once, restyled to the page. Note: use `tabindex="0"` with `data-tip`, not a bare `title`, because phones never show `title` and a tap opens the tooltip only on a focusable element. Check the page at a phone width.',
     },
     tab_meta:
       "Opt-in: a long-lived artifact can show live state on the background browser tab with `window.lavish?.setDocumentMeta?.({ title, icon })`; see the README.",
@@ -609,7 +654,11 @@ export function createDesignOutput() {
         ],
         syntax:
           '<div class="tooltip" data-tip="More context"><button class="btn">Hover</button></div><div class="toast toast-end"><div class="alert alert-success">Saved</div></div>',
-        notes: ["Tooltips use `data-tip` for text.", "Toast is a positioned wrapper; put `alert` content inside."],
+        notes: [
+          "Tooltips use `data-tip` for text.",
+          "Toast is a positioned wrapper; put `alert` content inside.",
+          "For short cross-references such as S1 or D.3, use `cross_references`: it opens on tap too.",
+        ],
       },
       mockup: {
         classes: [
