@@ -2553,55 +2553,34 @@ export function createArtifactSdk(
     postArtifactMessage("lavish:documentMeta", payload);
   }
 
-  // `lavish.storage`: a small key-value store that survives reloads. The sandboxed frame cannot use
-  // localStorage, so the chrome keeps the values and hands them over once per document.
-  let storageEntries = new Map();
-  let storageMaxBytes = 0;
-  /** @type {(value?: unknown) => void} */
-  let resolveStorageReady = () => {};
-  const storageReady = new Promise((resolve) => {
-    resolveStorageReady = resolve;
-  });
-  function receiveStorageEntries(entries, maxBytes) {
-    if (!entries || typeof entries !== "object" || Array.isArray(entries)) return;
-    storageEntries = new Map(Object.entries(entries).filter(([, value]) => typeof value === "string"));
-    storageMaxBytes = Number.isFinite(maxBytes) && maxBytes > 0 ? maxBytes : 0;
-    resolveStorageReady();
+  // `lavish.storage`: a key-value store that survives reloads. The sandboxed frame cannot use
+  // localStorage, so every call is a request the chrome answers once it has touched its own storage.
+  // Request ids carry this document's nonce, so a reply meant for an earlier document is ignored.
+  let storageRequestCounter = 0;
+  const storageRequests = new Map();
+  function storageRequest(op, name, value) {
+    if (parent === window) return Promise.reject(new Error("lavish.storage is available only inside Lavish"));
+    const requestId = ATTACHMENT_NONCE + ":" + ++storageRequestCounter;
+    return new Promise((resolve, reject) => {
+      storageRequests.set(requestId, { resolve, reject });
+      postArtifactMessage("lavish:storage", { request_id: requestId, op, name, value });
+    });
   }
-  function storageBytes(entries) {
-    let bytes = 0;
-    for (const [name, value] of entries) bytes += name.length + value.length;
-    return bytes;
+  function settleStorageRequest(msg) {
+    const pending = storageRequests.get(msg.request_id);
+    if (!pending) return;
+    storageRequests.delete(msg.request_id);
+    if (msg.ok === true) pending.resolve(typeof msg.value === "string" ? msg.value : null);
+    else pending.reject(new Error(String(msg.error || "lavish.storage request failed")));
   }
   const storage = {
-    /** @param {string} name */
-    async getItem(name) {
-      await storageReady;
-      const value = storageEntries.get(String(name));
-      return value === undefined ? null : value;
-    },
-    /** @param {string} name @param {string} value */
-    async setItem(name, value) {
-      await storageReady;
-      const entryName = String(name);
-      const entryValue = String(value);
-      const next = new Map(storageEntries).set(entryName, entryValue);
-      if (storageMaxBytes && storageBytes(next) > storageMaxBytes) {
-        throw new Error("lavish.storage is full (" + storageMaxBytes + " characters)");
-      }
-      storageEntries = next;
-      postArtifactMessage("lavish:storageSet", { name: entryName, value: entryValue });
-    },
-    /** @param {string} name */
-    async removeItem(name) {
-      await storageReady;
-      const entryName = String(name);
-      storageEntries.delete(entryName);
-      postArtifactMessage("lavish:storageSet", { name: entryName, value: null });
-    },
+    /** @param {string} name @returns {Promise<string | null>} */
+    getItem: (name) => storageRequest("get", String(name)),
+    /** @param {string} name @param {string} value @returns {Promise<void>} */
+    setItem: (name, value) => storageRequest("set", String(name), String(value)).then(() => undefined),
+    /** @param {string} name @returns {Promise<void>} */
+    removeItem: (name) => storageRequest("remove", String(name)).then(() => undefined),
   };
-  if (parent === window) resolveStorageReady();
-  else postArtifactMessage("lavish:storageRequest");
 
   /** @type {Window & { lavish?: unknown }} */ (window).lavish = {
     queuePrompt,
@@ -2634,7 +2613,7 @@ export function createArtifactSdk(
       window.scrollTo(Number(msg.x) || 0, Number(msg.y) || 0);
     }
     if (msg.type === "lavish:restoreReviewState") restoreReviewState(msg.state);
-    if (msg.type === "lavish:storageEntries") receiveStorageEntries(msg.entries, msg.max_bytes);
+    if (msg.type === "lavish:storageResult") settleStorageRequest(msg);
     if (msg.type === "lavish:revealElement") revealElement(msg.selector);
     if (msg.type === "lavish:queuedAnchors") {
       queuedAnchorSelectors = new Set(Array.isArray(msg.selectors) ? msg.selectors.map(String) : []);

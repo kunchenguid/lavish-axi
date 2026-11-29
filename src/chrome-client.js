@@ -17,10 +17,8 @@ const reviewStateStorageKey = "lavish-axi:review-state:" + key;
 // still read and copy it after the anchor it was written against is gone for good.
 const retiredDraftStorageKey = "lavish-axi:retired-drafts:" + key;
 // Settings the artifact saves through `lavish.storage`. Its sandboxed frame has no storage of its
-// own, so they live in this page's localStorage, keyed per session and bounded so an artifact
-// cannot crowd out the chrome's own state.
-const artifactStorageKey = "lavish-axi:artifact-storage:" + key;
-const ARTIFACT_STORAGE_MAX_BYTES = 16 * 1024;
+// own, so each one lives in this page's localStorage under its own key, scoped to the session.
+const artifactStoragePrefix = "lavish-axi:artifact-storage:" + key + ":";
 /** @type {any[]} */
 const retiredDraftNodes = [];
 const internalQueueKeyField = "_lavishQueueKey";
@@ -388,34 +386,29 @@ function saveJsonState(storageKey, value) {
   }
 }
 
-/** @returns {Map<string, string>} */
-function loadArtifactStorage() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(artifactStorageKey) || "{}");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return new Map();
-    return new Map(Object.entries(parsed).filter(([, value]) => typeof value === "string"));
-  } catch {
-    return new Map();
+function handleArtifactStorage(msg) {
+  const requestId = msg.request_id;
+  if (typeof requestId !== "string" || !requestId) return;
+  const reply = (result) => postToFrame({ type: "lavish:storageResult", request_id: requestId, ...result });
+  const name = msg.name;
+  if (typeof name !== "string") {
+    reply({ ok: false, error: "lavish.storage needs a string name" });
+    return;
   }
-}
-
-function artifactStorageBytes(entries) {
-  let bytes = 0;
-  for (const [name, value] of entries) bytes += name.length + value.length;
-  return bytes;
-}
-
-function writeArtifactStorage(name, value) {
-  if (typeof name !== "string" || !name || (typeof value !== "string" && value !== null)) return;
-  const entries = loadArtifactStorage();
-  if (value === null) entries.delete(name);
-  else entries.set(name, value);
-  if (artifactStorageBytes(entries) > ARTIFACT_STORAGE_MAX_BYTES) return;
   try {
-    if (entries.size) localStorage.setItem(artifactStorageKey, JSON.stringify(Object.fromEntries(entries)));
-    else localStorage.removeItem(artifactStorageKey);
-  } catch {
-    // The artifact keeps its in-memory copy if browser storage is unavailable.
+    if (msg.op === "get") {
+      reply({ ok: true, value: localStorage.getItem(artifactStoragePrefix + name) });
+    } else if (msg.op === "set" && typeof msg.value === "string") {
+      localStorage.setItem(artifactStoragePrefix + name, msg.value);
+      reply({ ok: true, value: null });
+    } else if (msg.op === "remove") {
+      localStorage.removeItem(artifactStoragePrefix + name);
+      reply({ ok: true, value: null });
+    } else {
+      reply({ ok: false, error: "unsupported lavish.storage request" });
+    }
+  } catch (error) {
+    reply({ ok: false, error: "browser storage refused the request: " + String(error?.message || error) });
   }
 }
 
@@ -4373,16 +4366,8 @@ window.addEventListener("message", (event) => {
   if (event.source !== frame.contentWindow) return;
 
   const msg = event.data || {};
-  if (msg.type === "lavish:storageRequest") {
-    postToFrame({
-      type: "lavish:storageEntries",
-      entries: Object.fromEntries(loadArtifactStorage()),
-      max_bytes: ARTIFACT_STORAGE_MAX_BYTES,
-    });
-    return;
-  }
-  if (msg.type === "lavish:storageSet") {
-    writeArtifactStorage(msg.name, msg.value);
+  if (msg.type === "lavish:storage") {
+    handleArtifactStorage(msg);
     return;
   }
   const messageToken = String(msg.artifact_load_token || "");

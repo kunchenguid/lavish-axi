@@ -9444,41 +9444,46 @@ test("a window that is not the artifact frame cannot set the tab", async () => {
   assert.equal(chrome.tab().title, "Plan \u00b7 Lavish");
 });
 
-test("artifact storage round-trips through the chrome's localStorage, per session and bounded", async () => {
+test("artifact storage answers each request only after the chrome's localStorage holds it", async () => {
   const chrome = await createChromeHarness();
-  const entriesReply = () => {
-    chrome.sendFrameMessage({ type: "lavish:storageRequest" });
-    const reply = [...chrome.postedToFrame].reverse().find((message) => message.type === "lavish:storageEntries");
+  let next = 0;
+  const request = (fields) => {
+    const requestId = "doc:" + ++next;
+    // No load token: storage belongs to the session, so whichever document of it asks is answered.
+    chrome.sendFrameMessage({ type: "lavish:storage", request_id: requestId, ...fields });
+    const reply = chrome.postedToFrame.find((message) => message.request_id === requestId);
     assert.ok(reply, "the chrome answered the storage request");
-    return JSON.parse(JSON.stringify(reply));
+    assert.equal(reply.type, "lavish:storageResult");
+    return JSON.parse(JSON.stringify({ ok: reply.ok, value: reply.value, error: reply.error }));
   };
 
-  assert.deepEqual(entriesReply().entries, {});
-  // No load token: a storage message is answered for whichever document of this session asks.
-  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "theme", value: "light" });
-  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "__proto__", value: "kept" });
-  assert.deepEqual(entriesReply().entries, { theme: "light", ["__proto__"]: "kept" });
-  assert.equal(JSON.parse(chrome.localStore.get("lavish-axi:artifact-storage:abc")).theme, "light");
+  assert.deepEqual(request({ op: "get", name: "theme" }), { ok: true, value: null });
+  assert.deepEqual(request({ op: "set", name: "theme", value: "light" }), { ok: true, value: null });
+  assert.equal(chrome.localStore.get("lavish-axi:artifact-storage:abc:theme"), "light");
+  // The empty string is a valid Storage key, and a large value is the browser's to refuse, not Lavish's.
+  const large = "x".repeat(64 * 1024);
+  assert.equal(request({ op: "set", name: "", value: large }).ok, true);
+  assert.deepEqual(request({ op: "get", name: "" }), { ok: true, value: large });
 
-  const limit = entriesReply().max_bytes;
-  assert.equal(limit, 16 * 1024);
-  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "big", value: "x".repeat(limit) });
-  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "count", value: 3 });
-  assert.deepEqual(Object.keys(entriesReply().entries).sort(), ["__proto__", "theme"]);
+  // Another Lavish tab of this session wrote directly; this tab's next read sees it and a write
+  // to a different name leaves it alone.
+  chrome.localStore.set("lavish-axi:artifact-storage:abc:density", "compact");
+  assert.deepEqual(request({ op: "set", name: "theme", value: "dark" }), { ok: true, value: null });
+  assert.deepEqual(request({ op: "get", name: "density" }), { ok: true, value: "compact" });
 
-  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "theme", value: null });
-  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "__proto__", value: null });
-  assert.deepEqual(entriesReply().entries, {});
-  assert.equal(chrome.localStore.has("lavish-axi:artifact-storage:abc"), false);
+  assert.deepEqual(request({ op: "remove", name: "theme" }), { ok: true, value: null });
+  assert.equal(chrome.localStore.has("lavish-axi:artifact-storage:abc:theme"), false);
+  assert.equal(request({ op: "set", name: "count", value: 3 }).ok, false);
+  assert.equal(chrome.localStore.has("lavish-axi:artifact-storage:abc:count"), false);
 
-  chrome.localStore.set("lavish-axi:artifact-storage:other", JSON.stringify({ theme: "dark" }));
-  assert.deepEqual(entriesReply().entries, {});
+  chrome.localStore.set("lavish-axi:artifact-storage:other:mode", "dark");
+  assert.deepEqual(request({ op: "get", name: "mode" }), { ok: true, value: null });
 });
 
-test("artifact storage answers with no saved settings when the browser refuses localStorage", async () => {
+test("artifact storage reports a refused localStorage to the artifact instead of claiming success", async () => {
   const chrome = await createChromeHarness({ localStorageThrows: true });
-  chrome.sendFrameMessage({ type: "lavish:storageSet", name: "theme", value: "light" });
-  chrome.sendFrameMessage({ type: "lavish:storageRequest" });
-  const reply = [...chrome.postedToFrame].reverse().find((message) => message.type === "lavish:storageEntries");
-  assert.deepEqual(JSON.parse(JSON.stringify(reply.entries)), {});
+  chrome.sendFrameMessage({ type: "lavish:storage", request_id: "doc:1", op: "set", name: "theme", value: "light" });
+  const reply = chrome.postedToFrame.find((message) => message.request_id === "doc:1");
+  assert.equal(reply.ok, false);
+  assert.match(reply.error, /storage disabled/);
 });

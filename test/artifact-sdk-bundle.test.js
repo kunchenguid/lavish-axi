@@ -1435,35 +1435,44 @@ test("setDocumentMeta forwards null to restore, omits unset fields and drops non
   );
 });
 
-test("lavish.storage waits for the chrome's saved values, then reads and writes through it", async () => {
+test("lavish.storage settles each call from the chrome's answer to that exact request", async () => {
   const sdk = bootSdk();
-  assert.ok(sdk.posted.some((entry) => entry.type === "lavish:storageRequest"));
+  const lastRequest = () => sdk.posted.filter((entry) => entry.type === "lavish:storage").at(-1);
+  const answer = (fields) =>
+    sdk.sendChromeMessage({ type: "lavish:storageResult", request_id: lastRequest().request_id, ...fields });
+
   let settled = false;
-  const pending = sdk.api.storage.getItem("theme").then((value) => {
+  const write = sdk.api.storage.setItem("", 42).then(() => {
     settled = true;
-    return value;
   });
+  const request = lastRequest();
+  assert.deepEqual(
+    { op: request.op, name: request.name, value: request.value, token: request.artifact_load_token },
+    { op: "set", name: "", value: "42", token: "load-token" },
+  );
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(settled, false, "a read before the chrome answers waits instead of reporting nothing saved");
+  assert.equal(settled, false, "a write is not reported as saved before the chrome confirms it");
+  // A reply carrying another document's request id never settles this one.
+  sdk.sendChromeMessage({ type: "lavish:storageResult", request_id: "other-doc:1", ok: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false);
+  answer({ ok: true, value: null });
+  await write;
 
-  sdk.sendChromeMessage({ type: "lavish:storageEntries", entries: { theme: "light", bad: 7 }, max_bytes: 20 });
-  assert.equal(await pending, "light");
-  assert.equal(await sdk.api.storage.getItem("bad"), null);
+  const read = sdk.api.storage.getItem("theme");
+  answer({ ok: true, value: "light" });
+  assert.equal(await read, "light");
 
-  await sdk.api.storage.setItem("theme", "dark");
-  assert.equal(await sdk.api.storage.getItem("theme"), "dark");
-  await sdk.api.storage.removeItem("theme");
-  assert.equal(await sdk.api.storage.getItem("theme"), null);
-  const writes = sdk.posted
-    .filter((entry) => entry.type === "lavish:storageSet")
-    .map((entry) => ({ name: entry.name, value: entry.value }));
-  assert.deepEqual(writes, [
-    { name: "theme", value: "dark" },
-    { name: "theme", value: null },
-  ]);
+  const missing = sdk.api.storage.getItem("absent");
+  answer({ ok: true, value: null });
+  assert.equal(await missing, null);
 
-  // 20 characters: "note" (4) plus 17 is one past the limit the chrome announced.
-  await assert.rejects(sdk.api.storage.setItem("note", "x".repeat(17)), /lavish\.storage is full/);
-  assert.equal(await sdk.api.storage.getItem("note"), null);
-  assert.equal(sdk.posted.filter((entry) => entry.type === "lavish:storageSet").length, 2);
+  const refused = sdk.api.storage.setItem("theme", "dark");
+  answer({ ok: false, error: "browser storage refused the request: QuotaExceededError" });
+  await assert.rejects(refused, /QuotaExceededError/);
+
+  const removal = sdk.api.storage.removeItem("theme");
+  assert.equal(lastRequest().op, "remove");
+  answer({ ok: true, value: null });
+  assert.equal(await removal, undefined);
 });
