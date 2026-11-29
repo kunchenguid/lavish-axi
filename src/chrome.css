@@ -1725,6 +1725,10 @@ iframe {
   opacity: 1;
   transition: opacity var(--dur-fast) var(--ease);
 }
+/* The artifact follows the viewer's system preference, independently of the dark chrome. */
+iframe#artifact {
+  color-scheme: light dark;
+}
 body.layout-gate-active iframe#artifact {
   opacity: 0;
 }
