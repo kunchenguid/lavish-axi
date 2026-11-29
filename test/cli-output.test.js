@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +15,8 @@ import { AxiError } from "axi-sdk-js";
 process.env.LAVISH_AXI_HOST = "127.0.0.1";
 process.env.LAVISH_AXI_LINK_HOST = "127.0.0.1";
 
+import { stateId } from "../src/paths.js";
+import { SessionStore } from "../src/session-store.js";
 import {
   collapseHomeDirectory,
   computeCopilotCliHookUpdate,
@@ -27,6 +29,8 @@ import {
   createOpenOutput,
   createPollOutput,
   createPlaybookOutput,
+  createSessionsOutput,
+  listenersFromHealth,
   createServerSpawnOptions,
   createShareOutput,
   createShareUnpublishOutput,
@@ -3744,4 +3748,157 @@ test("design output owns the library icon directive and the diagram playbook poi
   assert.match(diagram, /whiteboard_tooling\.library_icons/);
   assert.doesNotMatch(diagram, /%% lavish-icon/, "the syntax has one owner surface");
   assert.doesNotMatch(JSON.stringify(createHomeOutput({ bin: "lavish-axi", sessions: [] })), /lavish-icon|libraries/);
+});
+
+test("sessions output lists status, ended_by, queued notes, and the current listener owner", () => {
+  const output = createSessionsOutput({
+    sessions: [
+      { file: "/a.html", key: "/a.html", status: "open", pending_prompts: 2 },
+      { file: "/b.html", key: "/b.html", status: "feedback", pending_prompts: 0 },
+      { file: "/c.html", key: "/c.html", status: "ended", ended_by: "user", pending_prompts: 0 },
+      { file: "/d.html", key: "/d.html", status: "ended", pending_prompts: 0 },
+    ],
+    listeners: new Map([["/b.html", "claude-1"]]),
+  });
+
+  assert.deepEqual(output.sessions, [
+    { file: "/a.html", key: "/a.html", status: "open", ended_by: null, queued_notes: 2, owner: null },
+    { file: "/b.html", key: "/b.html", status: "open", ended_by: null, queued_notes: 0, owner: "claude-1" },
+    { file: "/c.html", key: "/c.html", status: "ended", ended_by: "user", queued_notes: 0, owner: null },
+    { file: "/d.html", key: "/d.html", status: "ended", ended_by: null, queued_notes: 0, owner: null },
+  ]);
+});
+
+test("sessions command is documented and keeps the listener alive guidance with one owner", () => {
+  assert.equal(normalizeArgv(["sessions", "--json"])[0], "sessions");
+  const help = getCommandHelp("sessions");
+  assert.match(help, /never starts the server/);
+  assert.match(help, /--json/);
+  for (const text of [getCommandHelp("poll"), getCommandHelp("poll", { agent: "codex" })]) {
+    assert.match(text, /Keeping the listener alive across agent sessions/);
+    assert.match(text, /poll <html-file> --owner <label> --takeover/);
+    assert.match(text, /Skip sessions with status ended/);
+  }
+});
+
+test("sessions command reads state read-only: no server is started and queued notes stay queued", async () => {
+  const dir = await mkdtemp(`${os.tmpdir()}/lavish-axi-sessions-test-`);
+  try {
+    const artifact = path.join(dir, "report.html");
+    await writeFile(artifact, "<h1>Hello</h1>", "utf8");
+    const store = new SessionStore(path.join(dir, "state.json"));
+    const open = await store.upsertSession(artifact, "http://127.0.0.1:1/session/x");
+    await store.queuePrompts(open.key, {
+      domSnapshot: 'uid=1 h1 "Hello"',
+      prompts: [{ uid: "", prompt: "Note", selector: "", tag: "message", text: "Freeform message" }],
+    });
+    const endedArtifact = path.join(dir, "old.html");
+    await writeFile(endedArtifact, "<h1>Old</h1>", "utf8");
+    const ended = await store.upsertSession(endedArtifact, "http://127.0.0.1:1/session/y");
+    await store.endSession(ended.key, "user");
+    const before = await readFile(path.join(dir, "state.json"), "utf8");
+
+    const result = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("../bin/lavish-axi.js", import.meta.url)), "sessions", "--json"],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        // A free port that nothing listens on: a command that tried to start a server would hang or fail.
+        env: { ...process.env, LAVISH_AXI_STATE_DIR: dir, LAVISH_AXI_TELEMETRY: "0", LAVISH_AXI_PORT: "1" },
+        encoding: "utf8",
+      },
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+    const listed = JSON.parse(result.stdout);
+    assert.deepEqual(
+      listed.map(({ file, status, ended_by, queued_notes, owner }) => ({
+        file,
+        status,
+        ended_by,
+        queued_notes,
+        owner,
+      })),
+      [
+        { file: await realpath(endedArtifact), status: "ended", ended_by: "user", queued_notes: 0, owner: null },
+        { file: await realpath(artifact), status: "open", ended_by: null, queued_notes: 1, owner: null },
+      ],
+    );
+    assert.ok(listed.every((entry) => typeof entry.key === "string" && entry.key.length > 0));
+    assert.equal(await readFile(path.join(dir, "state.json"), "utf8"), before, "state file is untouched");
+    assert.equal(existsSync(path.join(dir, "server.log")), false, "no server was spawned");
+    const after = await store.findByKey(open.key);
+    assert.equal(after.pending_prompts, 1, "queued notes are not consumed");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("sessions never rewrites an unmigrated state file", async () => {
+  const dir = await mkdtemp(`${os.tmpdir()}/lavish-axi-sessions-legacy-test-`);
+  try {
+    const artifact = path.join(dir, "legacy.html");
+    await writeFile(artifact, "<h1>Legacy</h1>", "utf8");
+    const file = await realpath(artifact);
+    // No delivery_seq key: readState() would migrate this record and persist it.
+    const legacy = {
+      sessions: {
+        legacykey: {
+          key: "legacykey",
+          file,
+          url: "http://127.0.0.1:1/session/legacy",
+          status: "open",
+          pending_prompts: 0,
+          prompts: [],
+          chat: [{ role: "user", text: "old note", prompt_id: "p1" }],
+        },
+      },
+    };
+    const statePath = path.join(dir, "state.json");
+    await writeFile(statePath, `${JSON.stringify(legacy)}`, "utf8");
+    const old = new Date(Date.now() - 3_600_000);
+    await utimes(statePath, old, old);
+    const before = await readFile(statePath, "utf8");
+    const beforeMtime = (await stat(statePath)).mtimeMs;
+
+    const listed = await new SessionStore(statePath).listSessions({ readOnly: true });
+    assert.equal(listed.length, 1);
+    assert.equal(await readFile(statePath, "utf8"), before, "state file bytes are untouched");
+    assert.equal((await stat(statePath)).mtimeMs, beforeMtime, "state file mtime is untouched");
+
+    const result = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("../bin/lavish-axi.js", import.meta.url)), "sessions", "--json"],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        env: { ...process.env, LAVISH_AXI_STATE_DIR: dir, LAVISH_AXI_TELEMETRY: "0", LAVISH_AXI_PORT: "1" },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout)[0].file, file);
+    assert.equal(await readFile(statePath, "utf8"), before, "the command leaves the state file untouched");
+    assert.equal((await stat(statePath)).mtimeMs, beforeMtime);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("sessions ignores listeners reported by another installation's server", () => {
+  const listeners = [{ key: "k1", label: "claude-1" }];
+  const own = listenersFromHealth({ app: "lavish-axi", state_id: stateId(), listeners });
+  assert.deepEqual([...own], [["k1", "claude-1"]]);
+  const foreign = listenersFromHealth({ app: "lavish-axi", state_id: `${stateId()}-other`, listeners });
+  assert.equal(foreign.size, 0, "a foreign installation's listener table is not ours");
+  assert.equal(listenersFromHealth({ app: "something-else", listeners }).size, 0);
+  assert.equal(listenersFromHealth(null).size, 0);
+});
+
+test("restart guidance reuses the wake-path rules instead of prescribing background for every harness", () => {
+  for (const agent of ["generic", "codex"]) {
+    const help = getCommandHelp("poll", { agent });
+    assert.match(help, /following the wake-path rules above/);
+    assert.doesNotMatch(help, /as a harness-native tracked background command so a note wakes you/);
+  }
+  assert.match(getCommandHelp("poll", { agent: "codex" }), /keep the poll attached to the active turn/);
 });
