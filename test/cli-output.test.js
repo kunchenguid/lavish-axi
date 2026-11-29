@@ -429,6 +429,23 @@ test("design output prints copy-pasteable CDN URLs so agents can opt in to Daisy
   assert.ok(output.reference.mockup.notes.some((item) => item.includes("line numbers")));
 });
 
+test("design output gives short cross-references a tooltip that opens on hover and on tap", () => {
+  const { cross_references: refs, reference } = createDesignOutput();
+
+  assert.match(refs.use_when, /short ID/);
+  assert.match(refs.how, /<abbr class="tip" tabindex="0" data-tip="/);
+  assert.match(refs.how, /one-sentence/);
+  assert.match(refs.how, /not a bare `title`/);
+  assert.match(refs.how, /phone width/);
+  assert.match(refs.snippet, /\.tip::after \{[^}]*content: attr\(data-tip\)[^}]*display: none/);
+  assert.match(refs.snippet, /\.tip:hover::after,\s*\.tip:focus::after \{ display: block; \}/);
+  assert.match(refs.snippet, /\.tip::after \{[^}]*position: fixed/);
+  assert.match(refs.snippet, /@media \(max-width: \d+px\) \{\s*\.tip::after \{ left: 0\.75rem; right: 0\.75rem;/);
+  for (const edge of ["top", "bottom", "left", "right"]) assert.match(refs.snippet, new RegExp(`"--tip-${edge}"`));
+  assert.doesNotMatch(refs.snippet, /outline:\s*none/);
+  assert.ok(reference.tooltip_toast.notes.some((note) => note.includes("`cross_references`")));
+});
+
 test("design output recommends luxury as the default theme and warns against @apply on DaisyUI classes", () => {
   const output = createDesignOutput();
 
