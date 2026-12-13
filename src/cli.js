@@ -107,6 +107,8 @@ const POLL_AGENT_REPLY_NEXT_POINTER =
   "The Conversation panel's Markdown subset is in `lavish-axi poll --help` and README.";
 const COMMENT_THREAD_RULE =
   "A prompt that carries `comment_thread` is a comment, not a change request: answer it, and do not edit the artifact for it. If it seems to call for a change, say so in the answer; the user sends changes as their own requests. Answer comments before any other work, because the user is waiting in that thread.";
+const ENDED_COMMENT_RULE =
+  "A prompt that carries `comment_thread` is a comment, not a change request: do not edit the artifact for it, and answer it directly in this conversation, because the session has ended.";
 const POLL_VALUE_FLAGS = ["--agent-reply", "--agent-reply-file", "--timeout-ms", "--owner", "--thread"];
 const AGENT_REPLY_JSON_LIMIT_BYTES = 2 * 1024 * 1024;
 const AGENT_REPLY_JSON_ENVELOPE_BYTES = Buffer.byteLength(JSON.stringify({ agent_reply: "" }));
@@ -663,6 +665,7 @@ function createFeedbackNextStep(file, artifactFailures, sessionEnded, endedBy, p
   const commentThreads = [...new Set(prompts.map((prompt) => prompt?.comment_thread).filter(Boolean))];
   const commentNote = commentThreads.length ? `${COMMENT_THREAD_RULE} ` : "";
   if (sessionEnded) {
+    const endedCommentNote = commentThreads.length ? `${ENDED_COMMENT_RULE} ` : "";
     const failureNote =
       count > 0
         ? endedBy === "user"
@@ -674,9 +677,9 @@ function createFeedbackNextStep(file, artifactFailures, sessionEnded, endedBy, p
         count > 0
           ? ""
           : ` Only run \`lavish-axi ${file} --reopen\` if the user explicitly asks for further review or something genuinely important needs their visual attention.`;
-      return `${failureNote}${commentNote}${layoutNote}${whiteboardNote}${attachmentNote}This was the last feedback before the user ended the session. Stop polling ${file} and do not reopen it - deliver any remaining updates directly in this conversation instead.${reopenNote}`;
+      return `${failureNote}${endedCommentNote}${layoutNote}${whiteboardNote}${attachmentNote}This was the last feedback before the user ended the session. Stop polling ${file} and do not reopen it - deliver any remaining updates directly in this conversation instead.${reopenNote}`;
     }
-    return `${failureNote}${commentNote}${layoutNote}${whiteboardNote}${attachmentNote}This was the last feedback before the Lavish Editor session ended. Stop polling ${file}. Deliver any remaining updates directly in this conversation, or run \`lavish-axi ${file}\` to open a fresh session if the user needs further visual review.`;
+    return `${failureNote}${endedCommentNote}${layoutNote}${whiteboardNote}${attachmentNote}This was the last feedback before the Lavish Editor session ended. Stop polling ${file}. Deliver any remaining updates directly in this conversation, or run \`lavish-axi ${file}\` to open a fresh session if the user needs further visual review.`;
   }
   const replyGuidance = `${POLL_AGENT_REPLY_RULE} ${POLL_AGENT_REPLY_NEXT_POINTER} The poll waits silently until the user sends more feedback, ends the session, or leaves every review window disconnected past the reconnect grace period - never kill it. ${pollExecutionGuidance({ agent })}`;
   const answerEachThread = `Answer each one in its own thread with \`lavish-axi reply ${file} --thread <comment_thread> --agent-reply "<answer>"\`. `;

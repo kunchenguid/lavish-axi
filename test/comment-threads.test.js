@@ -152,6 +152,28 @@ test("poll output tells the agent to answer comments without editing the artifac
   assert.doesNotMatch(nextStep([change("Shorten this")]), /comment_thread/);
 });
 
+test("a comment in the last delivery before a session end is answered in the agent conversation", () => {
+  const file = "/tmp/report.html";
+  for (const endedBy of ["user", "agent"]) {
+    const nextStep = (prompts) =>
+      createPollOutput({
+        file,
+        response: { status: "feedback", dom_snapshot: "", prompts, session_ended: true, ended_by: endedBy },
+      }).next_step;
+
+    for (const prompts of [[comment("Why?")], [comment("Why?"), change("Shorten this")]]) {
+      const step = nextStep(prompts);
+      assert.match(step, /not a change request: do not edit the artifact for it/);
+      assert.match(step, /answer it directly in this conversation/);
+      assert.doesNotMatch(step, /waiting in that thread/);
+      assert.doesNotMatch(step, /--thread/);
+      assert.match(step, /Stop polling \/tmp\/report\.html/);
+    }
+
+    assert.doesNotMatch(nextStep([change("Shorten this")]), /comment_thread/);
+  }
+});
+
 /**
  * @param {string[]} args
  * @param {NodeJS.ProcessEnv} env
