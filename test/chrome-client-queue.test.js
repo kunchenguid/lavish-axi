@@ -511,6 +511,7 @@ async function createChromeHarness({
       },
     },
     window: {
+      innerHeight: 900,
       clearTimeout: fakeClearTimeout,
       setTimeout: fakeSetTimeout,
       addEventListener(type, handler) {
@@ -9442,4 +9443,279 @@ test("a window that is not the artifact frame cannot set the tab", async () => {
     });
   }
   assert.equal(chrome.tab().title, "Plan \u00b7 Lavish");
+});
+
+// ---- Comment threads ----
+
+const COMMENT_ANCHOR = { kind: "element", label: "<h1>", excerpt: "Plan", selector: "h1" };
+
+function commentPromptMessage(prompt) {
+  return { type: "lavish:postComment", prompt: { uid: "1", prompt, selector: "h1", tag: "h1", text: "Plan" } };
+}
+
+function threadChat(...texts) {
+  return texts.map((text, index) => ({
+    role: index % 2 ? "agent" : "user",
+    ...(index % 2 ? { html: `<p>${text}</p>` } : { kind: "annotation", anchor: COMMENT_ANCHOR }),
+    text,
+    comment_thread: "thread-a",
+    at: `2026-12-11T10:0${index}:00.000Z`,
+  }));
+}
+
+function lastThreadsMessage(chrome) {
+  return chrome.postedToFrame.filter((message) => message.type === "lavish:commentThreads").at(-1);
+}
+
+test("a comment is sent at once and alone while queued notes stay queued", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Shorten this", selector: "p", tag: "p", text: "Body" },
+  });
+  chrome.sendFrameMessage(commentPromptMessage("Why this order?"));
+  await flushPromises();
+
+  assert.equal(posts.length, 1, "no Send click and no snapshot round-trip");
+  assert.deepEqual(
+    posts[0].prompts.map((prompt) => prompt.prompt),
+    ["Why this order?"],
+  );
+  assertPromptIdentity(posts[0].prompts[0].comment_thread);
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Shorten this"],
+  );
+});
+
+test("a comment that cannot be sent is kept and can be sent again", async () => {
+  let online = false;
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      if (!online) throw new Error("offline");
+      posts.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+  });
+  chrome.sendFrameMessage(commentPromptMessage("Why this order?"));
+  await flushPromises();
+  await flushPromises();
+  assert.match(chrome.element("queuedLog").innerHTML, /Comment not sent/);
+  assert.equal(chrome.queued().length, 1);
+
+  online = true;
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  assert.equal(posts[0].prompts[0].prompt, "Why this order?");
+  assertPromptIdentity(posts[0].prompts[0].comment_thread);
+  assert.equal(chrome.queued().length, 0);
+});
+
+test("a page script cannot write into a comment thread", async () => {
+  const chrome = await createChromeHarness();
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Forged", selector: "h1", tag: "h1", text: "Plan", comment_thread: "thread-a" },
+  });
+  assert.equal("comment_thread" in chrome.queued()[0], false);
+});
+
+test("the artifact learns where threads are and whether they are unread, never what was said", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: threadChat("Why this order?", "Cost comes first") },
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(lastThreadsMessage(chrome))), {
+    type: "lavish:commentThreads",
+    threads: [{ id: "thread-a", selector: "h1", count: 2, unread: true }],
+    open: "",
+  });
+  assert.doesNotMatch(JSON.stringify(chrome.postedToFrame), /Why this order|Cost comes first/);
+});
+
+test("opening a pin shows the thread, marks it read, and a follow-up continues it", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: threadChat("Why this order?", "Cost comes first") },
+    fetchImpl: async (url, init = {}) => {
+      posts.push(JSON.parse(init.body));
+      return { ok: true };
+    },
+  });
+  assert.equal(chrome.element("threadPopover").hidden, true);
+
+  chrome.sendFrameMessage({ type: "lavish:openThread", thread_id: "thread-a" });
+  assert.equal(chrome.element("threadPopover").hidden, false);
+  assert.match(chrome.element("threadLog").innerHTML, /Why this order\?[\s\S]*Cost comes first/);
+  assert.equal(lastThreadsMessage(chrome).threads[0].unread, false);
+  assert.equal(lastThreadsMessage(chrome).open, "thread-a");
+
+  const input = chrome.element("threadInput");
+  input.value = "What if it changes?";
+  input.dispatch("input");
+  assert.match(chrome.storage.get("lavish-axi:thread-drafts:abc"), /What if it changes/);
+  chrome.element("threadReply").click();
+  await flushPromises();
+
+  assert.equal(input.value, "");
+  assert.equal(chrome.storage.get("lavish-axi:thread-drafts:abc"), "[]");
+  assert.deepEqual(publicPostedBody(posts[0]).prompts, [
+    {
+      uid: "",
+      prompt: "What if it changes?",
+      selector: "h1",
+      tag: "h1",
+      text: "Plan",
+      comment_thread: "thread-a",
+    },
+  ]);
+
+  chrome.sendFrameMessage({ type: "lavish:openThread", thread_id: "thread-a" });
+  assert.equal(chrome.element("threadPopover").hidden, true, "its pin closes an open thread");
+});
+
+test("Focus gives the thread the whole page, and Escape steps back out of it", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: threadChat("Why this order?", "Cost comes first") },
+  });
+  const popover = chrome.element("threadPopover");
+  const focusButton = chrome.element("threadFocus");
+  const escape = () => chrome.dispatchDocumentKeydown({ key: "Escape" });
+  chrome.sendFrameMessage({ type: "lavish:openThread", thread_id: "thread-a" });
+  const input = chrome.element("threadInput");
+  input.value = "Half a thought";
+  input.dispatch("input");
+  focusButton.click();
+  focusButton.click();
+  assert.equal(focusButton.textContent, "Focus");
+
+  focusButton.click();
+  assert.equal(popover.classList.contains("is-focused"), true);
+  assert.equal(focusButton.textContent, "Back to page");
+  assert.equal(chrome.element("artifact").inert, true, "the page behind it is out of reach");
+  assert.equal(chrome.element("panel").inert, true);
+
+  escape();
+  assert.equal(popover.classList.contains("is-focused"), false);
+  assert.equal(popover.hidden, false, "the first Escape only leaves focus mode");
+  assert.equal(chrome.element("artifact").inert, false);
+  assert.equal(chrome.element("panel").inert, false);
+  assert.equal(input.value, "Half a thought");
+
+  focusButton.click();
+  chrome.element("threadClose").click();
+  assert.equal(popover.hidden, true);
+  assert.equal(chrome.element("artifact").inert, false, "closing the thread gives the page back");
+  assert.equal(chrome.element("panel").inert, false);
+});
+
+test("a thread box is moved by its header, stays inside the frame, and follows its element", async () => {
+  const localStore = new Map();
+  const chrome = await createChromeHarness({
+    localStore,
+    sessionData: { ...defaultSessionData, initialChat: threadChat("Why this order?", "Cost comes first") },
+  });
+  const popover = chrome.element("threadPopover");
+  const bounds = { left: 0, top: 0, right: 1000, bottom: 700, width: 1000, height: 700 };
+  chrome.element("artifact").getBoundingClientRect = () => bounds;
+  Object.defineProperties(popover, {
+    offsetWidth: { value: 440 },
+    offsetHeight: { value: 300 },
+    offsetLeft: { get: () => parseFloat(popover.style.left) },
+    offsetTop: { get: () => parseFloat(popover.style.top) },
+  });
+  const place = () => [popover.style.left, popover.style.top];
+  const anchorAt = (top) =>
+    chrome.sendFrameMessage({
+      type: "lavish:threadAnchor",
+      thread_id: "thread-a",
+      rect: { left: 100, top, right: 300, bottom: top + 40 },
+    });
+  const within = (...matches) => ({
+    dataset: {},
+    closest: (selector) => (matches.includes(selector) ? { dataset: {} } : null),
+  });
+  const drag = (target, dx, dy) => {
+    popover.dispatch("pointerdown", {
+      target,
+      pointerId: 1,
+      button: 0,
+      clientX: 400,
+      clientY: 100,
+      preventDefault() {},
+    });
+    popover.dispatch("pointermove", { target, pointerId: 1, clientX: 400 + dx, clientY: 100 + dy });
+    popover.dispatch("pointerup", { target, pointerId: 1, clientX: 400 + dx, clientY: 100 + dy });
+  };
+  chrome.sendFrameMessage({ type: "lavish:openThread", thread_id: "thread-a" });
+  anchorAt(80);
+  assert.deepEqual(place(), ["312px", "80px"]);
+
+  drag(within(".thread-head", "button"), 50, 50);
+  assert.deepEqual(place(), ["312px", "80px"], "a press on a header button is not a drag");
+
+  drag(within(".thread-head"), 100, 150);
+  assert.deepEqual(place(), ["412px", "230px"]);
+  assert.equal(localStore.has("lavish-axi:thread-size"), false, "moving the box sets no size");
+
+  anchorAt(60);
+  assert.deepEqual(place(), ["412px", "210px"], "it follows its element as the page scrolls");
+
+  drag(within(".thread-head"), 2000, 2000);
+  assert.deepEqual(place(), ["548px", "388px"], "it cannot leave the frame");
+});
+
+test("a reply that lands while its thread is closed marks the pin unread", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: threadChat("Why this order?") },
+  });
+  assert.equal(lastThreadsMessage(chrome).threads[0].unread, false);
+  const [, reply] = threadChat("Why this order?", "Cost comes first");
+  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify(reply) });
+
+  assert.equal(lastThreadsMessage(chrome).threads[0].unread, true);
+  assert.equal(chrome.element("threadPopover").hidden, true, "nothing opens over the artifact uninvited");
+  assert.match(
+    chrome.element("chatLog").lastAppendedChild.innerHTML,
+    /Agent · Reply[\s\S]*&lt;h1&gt;[\s\S]*Open thread/,
+  );
+});
+
+test("the panel previews a thread reply as plain text, and the thread holds the whole reply", async () => {
+  const html =
+    "<p>It limits the <strong>blast radius</strong>: a &lt;b&gt; bug.</p><ul><li>First</li><li>" +
+    '<a href="https://example.com/a" target="_blank" rel="noopener noreferrer">Second</a></li></ul>';
+  const [comment, reply] = threadChat("Why this order?", "unused");
+  const chrome = await createChromeHarness({
+    sessionData: {
+      ...defaultSessionData,
+      initialChat: [comment, { ...reply, html }, { role: "agent", html, text: "unused", at: reply.at }],
+    },
+  });
+  const [, preview, plain] = chrome.element("chatLog").children.map((bubble) => bubble.innerHTML);
+  assert.match(
+    preview,
+    /<div class="thread-preview">It limits the blast radius: a &lt;b&gt; bug\. First Second<\/div>.*Open thread/,
+  );
+  assert.ok(!preview.includes(html));
+  assert.ok(plain.includes(html), "a reply outside any thread still shows in full");
+
+  chrome.sendFrameMessage({ type: "lavish:openThread", thread_id: "thread-a" });
+  assert.ok(chrome.element("threadLog").innerHTML.includes(html));
+});
+
+test("a comment's receipt has no Working step", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: threadChat("Why this order?") },
+  });
+  const html = chrome.element("chatLog").lastAppendedChild.innerHTML;
+  assert.match(html, /Seen: not yet[\s\S]*Done: not yet/);
+  assert.doesNotMatch(html, /Working/);
 });

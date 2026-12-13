@@ -108,6 +108,13 @@ const frame = /** @type {HTMLIFrameElement} */ (document.getElementById("artifac
 const panelScroll = /** @type {HTMLDivElement} */ (document.getElementById("panelScroll"));
 const queuedLog = /** @type {HTMLDivElement} */ (document.getElementById("queuedLog"));
 const chatLog = /** @type {HTMLDivElement} */ (document.getElementById("chatLog"));
+const threadPopover = /** @type {HTMLElement} */ (document.getElementById("threadPopover"));
+const threadAnchorLine = /** @type {HTMLDivElement} */ (document.getElementById("threadAnchor"));
+const threadLog = /** @type {HTMLDivElement} */ (document.getElementById("threadLog"));
+const threadInput = /** @type {HTMLTextAreaElement} */ (document.getElementById("threadInput"));
+const threadReplyButton = /** @type {HTMLButtonElement} */ (document.getElementById("threadReply"));
+const threadCloseButton = /** @type {HTMLButtonElement} */ (document.getElementById("threadClose"));
+const threadFocusButton = /** @type {HTMLButtonElement} */ (document.getElementById("threadFocus"));
 const chatComposer = /** @type {HTMLDivElement} */ (document.getElementById("chatComposer"));
 const chatInput = /** @type {HTMLTextAreaElement} */ (document.getElementById("chatInput"));
 const chatAttachments = /** @type {HTMLDivElement} */ (document.getElementById("chatAttachments"));
@@ -245,6 +252,13 @@ let nextSnapshotRequestId = 0;
 let nextSendOperationOrder = 0;
 let workingBubble = null;
 let displayedChat = initialChat.slice();
+// The comment thread on screen, and where its element sits in the artifact frame (null when the
+// element is gone or out of view, undefined until the artifact has said). See "Comment threads" below.
+let openThreadId = "";
+/** @type {{ left: number, top: number, right: number, bottom: number } | null | undefined} */
+let threadAnchorRect;
+let threadFocused = false;
+let postedCommentThreads = '[[],""]';
 let chatRevision = initialChatRevision;
 // Settlement is by per-submission identity, not displayed content: two tabs can queue notes
 // whose chat projection is identical (same selected text under one container, different range
@@ -611,7 +625,7 @@ function queuedBubbleHtml(prompt, index) {
     '<div class="bubble user queued" data-index="' +
     index +
     '"><small>' +
-    (sending ? "Sending\u2026" : "Queued") +
+    (sending ? "Sending\u2026" : prompt.comment_thread ? "Comment not sent" : "Queued") +
     ' <button class="queued-edit" type="button" aria-label="Edit queued prompt" data-index="' +
     index +
     '">' +
@@ -621,7 +635,7 @@ function queuedBubbleHtml(prompt, index) {
     '">' +
     REMOVE_ICON_SVG +
     "</button></small>" +
-    anchorHtml(promptAnchor(prompt)) +
+    anchorHtml(threadAnchor(prompt.comment_thread) || promptAnchor(prompt)) +
     userBubbleTextHtml(prompt, prompt.prompt) +
     bubbleAttachmentsHtml(prompt) +
     "</div>"
@@ -707,9 +721,15 @@ function render() {
     }
   }
   postQueuedAnchors();
+  renderCommentThreads();
   updateSendState();
   scrollPanelToBottom();
   renderSheetSummary();
+}
+
+// Nothing behind a thread in focus mode can be reached until the reviewer goes back to the page.
+function applyFrameInert() {
+  frame.inert = ended || terminalSubmission !== null || threadFocused;
 }
 
 function updateSendState() {
@@ -717,13 +737,15 @@ function updateSendState() {
   // A terminal send owns the exact review batch, so freeze interactions inside the
   // artifact without disabling annotation mode. Disabling annotation mode closes the
   // SDK card and destroys an unsent draft before delivery has actually succeeded.
-  frame.inert = ended || terminalReserved;
+  applyFrameInert();
   sendButton.disabled = ended || terminalReserved;
   sendAndEndButton.disabled = ended || Boolean(terminalSubmission?.inFlight);
   annotationSwitch.disabled = ended || terminalReserved;
   chatInput.disabled = ended || terminalReserved;
   chatAttachButton.disabled = ended || terminalReserved;
   endButton.disabled = ended || terminalReserved;
+  threadInput.disabled = ended || terminalReserved;
+  threadReplyButton.disabled = ended || terminalReserved;
   if (warningsQueueButton) updateWarningSelectionState();
 }
 
@@ -792,6 +814,7 @@ function replaceExpiredThumbnail(event) {
 }
 
 chatLog.addEventListener("error", replaceExpiredThumbnail, true);
+threadLog.addEventListener("error", replaceExpiredThumbnail, true);
 
 const UNSENT_OWNERSHIP_COPY =
   "Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along.";
@@ -907,23 +930,52 @@ async function copyText(text) {
 
 // One transcript entry, as the server serialized it (src/chat-messages.js). An agent entry's
 // `html` is the server's rendering of the agent's text and is the only html ever set here; a
-// user entry is always escaped text, with its anchor line and thumbnails when it carries them.
-function chatBubbleHtml(entry) {
+// user entry is always escaped text, with its anchor line and thumbnails when it carries them. In
+// the panel, a comment names its element and links to its thread, and an answer in one is only a
+// preview; inside the thread (`inThread`) the popover already shows where it is, and the answer is whole.
+function chatBubbleHtml(entry, inThread = false) {
+  const threadLink = entry.comment_thread && !inThread ? threadLinkHtml(entry.comment_thread) : "";
   if (entry.role === "agent") {
+    const html = typeof entry.html === "string" ? entry.html : "";
+    if (threadLink) {
+      return (
+        "<small>Agent \u00b7 Reply</small>" +
+        anchorHtml(threadAnchor(entry.comment_thread)) +
+        '<div class="thread-preview">' +
+        (html ? previewHtml(html) : escapeHtml(entry.text)) +
+        "</div>" +
+        threadLink
+      );
+    }
     return (
       "<small>Agent</small>" +
-      (typeof entry.html === "string" && entry.html
-        ? '<div class="chat-md">' + entry.html + "</div>"
+      (html
+        ? '<div class="chat-md">' + html + "</div>"
         : '<div class="bubble-text">' + escapeHtml(entry.text) + "</div>")
     );
   }
   return (
-    "<small>You</small>" +
-    anchorHtml(entry.anchor) +
+    (threadLink ? "<small>You \u00b7 Comment</small>" : "<small>You</small>") +
+    (inThread ? "" : anchorHtml(entry.anchor)) +
     userBubbleTextHtml(entry, entry.text) +
     bubbleAttachmentsHtml(entry) +
+    threadLink +
     receiptHtml(entry)
   );
+}
+
+// The server's rendering of a reply as one run of text, which CSS cuts to two lines. Its text is
+// already escaped, so dropping the tags leaves no markup behind.
+function previewHtml(html) {
+  return html
+    .replace(/<\/?(?:strong|em|code|a)\b[^>]*>/g, "")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function threadLinkHtml(thread) {
+  return '<button class="thread-link" type="button" data-thread="' + escapeHtml(thread) + '">Open thread</button>';
 }
 
 // Delivery receipt (docs/delivery-acks.md): the per-note view of what the server observed. Seen,
@@ -977,7 +1029,8 @@ function receiptHtml(entry) {
   return (
     '<div class="receipt">' +
     receiptStepHtml("Seen", entry.delivered_at) +
-    receiptStepHtml("Working", entry.working_at) +
+    // A comment asks for no edit, so there is no Working step to wait for.
+    (entry.comment_thread ? "" : receiptStepHtml("Working", entry.working_at)) +
     receiptStepHtml("Done", entry.done_at) +
     (entry.delivered_at ? "" : '<span class="receipt-note">' + escapeHtml(receiptNoteText()) + "</span>") +
     "</div>"
@@ -987,7 +1040,9 @@ function receiptHtml(entry) {
 // Only the pre-Seen line names the live presence, so a presence change rewrites that line alone.
 // Rebuilding the bubble would also rebuild its thumbnails and undo an "Image expired" placeholder.
 function refreshUnseenReceipts() {
-  for (const note of chatLog.querySelectorAll(".receipt-note")) note.textContent = receiptNoteText();
+  for (const log of [chatLog, threadLog]) {
+    for (const note of log.querySelectorAll(".receipt-note")) note.textContent = receiptNoteText();
+  }
 }
 
 function addChat(entry, shouldScroll = true) {
@@ -1008,6 +1063,7 @@ function chatEntryDisplayKey(entry) {
   return JSON.stringify({
     role: entry?.role === "agent" ? "agent" : "user",
     kind: entry?.kind,
+    comment_thread: entry?.comment_thread,
     text: String(entry?.text || ""),
     anchor: entry?.anchor,
     attachments: Array.isArray(entry?.attachments) ? entry.attachments.map((item) => String(item?.id || "")) : [],
@@ -1134,6 +1190,7 @@ function syncChat(chat, revision) {
   for (const note of retiredDraftNodes) chatLog.appendChild(note);
   const anchor = retiredDraftNodes[retiredDraftNodes.length - 1] || workingBubble || lastChatBubble;
   if (anchor) scrollElementIntoView(anchor);
+  renderCommentThreads();
   return true;
 }
 
@@ -1205,7 +1262,7 @@ function setReviewState(state) {
 }
 
 function hasUnsentDraft() {
-  if (editingPromptId) return true;
+  if (editingPromptId || threadDrafts.size) return true;
   return Boolean(lastReviewState && lastReviewState.card && String(lastReviewState.card.text || "").trim());
 }
 
@@ -1481,8 +1538,10 @@ if (sheetMedia && typeof sheetMedia.addEventListener === "function") {
 if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
   window.visualViewport.addEventListener("resize", syncVisualViewport);
   window.visualViewport.addEventListener("scroll", syncVisualViewport);
+  window.visualViewport.addEventListener("resize", refitThread);
 }
 window.addEventListener("resize", syncVisualViewport);
+window.addEventListener("resize", refitThread);
 syncVisualViewport();
 
 // ---- Desktop conversation panel collapse ----
@@ -1761,6 +1820,434 @@ function enqueuePrompt(rawPrompt, /** @type {FeedbackPreparation | null} */ prep
   render();
   return true;
 }
+
+// ---- Comment threads ----
+// A comment is a prompt carrying `comment_thread`. It asks the agent for an answer and never for an
+// edit, so it is posted at once and alone while queued notes stay where they are. It still passes
+// through `queued`: that is what persists it, shows it as Sending, and keeps it recoverable when the
+// POST fails. Threads themselves are never stored here - they are the transcript entries that share
+// an id - and the artifact is told only where to draw pins, never what was said.
+const THREAD_GAP_PX = 12;
+const THREAD_MIN_WIDTH_PX = 280;
+const THREAD_MIN_HEIGHT_PX = 220;
+// How tall a thread may always grow to fit its conversation, even over the element it is about.
+const THREAD_FIT_HEIGHT_PX = 460;
+// A size the reviewer dragged to is their preference for every thread, so it is kept per browser.
+// A side they never dragged stays absent and keeps fitting the conversation.
+const threadSizeStorageKey = "lavish-axi:thread-size";
+let threadSize = loadThreadSize();
+// Where a dragged box sits from its element, so it stays put under the pointer and follows scrolling.
+let threadOffset = null;
+let threadDrag = null;
+// The fitted height limit, settled once per conversation change: deriving it on every scroll would
+// resize the box while the artifact moves under it.
+let threadFitHeight = 0;
+let threadAtEnd = true;
+const threadDraftStorageKey = "lavish-axi:thread-drafts:" + key;
+const threadSeenStorageKey = "lavish-axi:threads-seen:" + key;
+const threadDrafts = new Map(jsonEntries(loadJsonState(threadDraftStorageKey, [])));
+// The time of the newest reply the reviewer has seen in each thread, shared by every tab.
+const threadsSeen = new Map(loadThreadsSeen());
+
+function jsonEntries(value) {
+  return Array.isArray(value) ? value.filter((entry) => Array.isArray(entry) && entry.length === 2) : [];
+}
+
+function loadThreadsSeen() {
+  try {
+    return jsonEntries(JSON.parse(localStorage.getItem(threadSeenStorageKey) || "[]"));
+  } catch {
+    return [];
+  }
+}
+
+function markThreadSeen(thread) {
+  if (!thread?.repliedAt || threadsSeen.get(thread.id) === thread.repliedAt) return;
+  threadsSeen.set(thread.id, thread.repliedAt);
+  try {
+    localStorage.setItem(threadSeenStorageKey, JSON.stringify([...threadsSeen]));
+  } catch {
+    // Storage refused only means the thread reads as new again after a reload.
+  }
+}
+
+function commentThreads() {
+  const threads = new Map();
+  for (const entry of displayedChat) {
+    const id = entry?.comment_thread;
+    if (!isPromptIdentity(id)) continue;
+    const thread = threads.get(id) || { id, anchor: null, entries: [], repliedAt: "" };
+    threads.set(id, thread);
+    thread.entries.push(entry);
+    thread.anchor ||= entry.anchor || null;
+    if (entry.role === "agent") thread.repliedAt = String(entry.at || "");
+  }
+  return threads;
+}
+
+function threadAnchor(id) {
+  if (!id) return null;
+  return displayedChat.find((entry) => entry?.comment_thread === id && entry.anchor)?.anchor || null;
+}
+
+function postComment(rawPrompt, thread) {
+  if (ended || !rawPrompt || typeof rawPrompt !== "object") return false;
+  const draft = { ...rawPrompt, comment_thread: thread };
+  // A queue key replaces an earlier answer to the same question; a comment replaces nothing.
+  delete draft[internalQueueKeyField];
+  if (!enqueuePrompt(draft)) return false;
+  submitComment(queued[queued.length - 1]);
+  return true;
+}
+
+// Unlike Send, this waits for no DOM snapshot: the comment already names its element.
+function submitComment(prompt) {
+  if (ended || terminalSubmission || isPromptSending(prompt)) return;
+  const acknowledgement = {};
+  pendingAcknowledgements.add(acknowledgement);
+  armSendAcknowledgementWarning();
+  submitQueued({
+    prompts: [prompt],
+    chatAtRequest: displayedChat.slice(),
+    domSnapshot: "",
+    endAfter: false,
+    terminal: null,
+    acknowledgement,
+    order: ++nextSendOperationOrder,
+  }).catch(() => {});
+  render();
+}
+
+function sendThreadReply() {
+  const text = threadInput.value.trim();
+  if (!text || !openThreadId) return;
+  const anchor = threadAnchor(openThreadId);
+  const prompt = {
+    uid: "",
+    prompt: text,
+    selector: anchor?.selector || "",
+    tag: anchor ? (anchor.kind === "element" ? String(anchor.label).replace(/[<>]/g, "") : anchor.kind) : "",
+    text: anchor?.excerpt || "",
+  };
+  if (!postComment(prompt, openThreadId)) return;
+  threadInput.value = "";
+  saveThreadDraft();
+}
+
+function saveThreadDraft() {
+  if (threadInput.value.trim()) threadDrafts.set(openThreadId, threadInput.value);
+  else threadDrafts.delete(openThreadId);
+  saveJsonState(threadDraftStorageKey, [...threadDrafts]);
+}
+
+function openCommentThread(id, { reveal = false } = {}) {
+  if (ended || !commentThreads().has(id)) return;
+  openThreadId = id;
+  threadAnchorRect = undefined;
+  threadOffset = null;
+  threadFitHeight = 0;
+  threadInput.value = String(threadDrafts.get(id) || "");
+  // The sheet covers the artifact on a phone, and the thread belongs to the artifact.
+  if (isMobileSheet()) setSheetOpen(false);
+  renderCommentThreads();
+  // An unchanged log is not rewritten, and hiding the box lost its scroll position.
+  scrollThreadToEnd();
+  if (reveal) postToFrame({ type: "lavish:revealElement", selector: threadAnchor(id)?.selector || "" });
+  threadInput.focus();
+}
+
+function closeCommentThread() {
+  if (!openThreadId) return;
+  openThreadId = "";
+  threadAnchorRect = undefined;
+  renderCommentThreads();
+}
+
+// Focus mode gives the thread the whole page below the bar. It lasts as long as the thread is open.
+function setThreadFocused(focused) {
+  keepThreadEnd(() => {
+    threadFocused = Boolean(focused);
+    threadPopover.classList.toggle("is-focused", threadFocused);
+    threadFocusButton.setAttribute("aria-pressed", String(threadFocused));
+    threadFocusButton.textContent = threadFocused ? "Back to page" : "Focus";
+    threadFocusButton.title = threadFocused
+      ? "Return to the thread beside its element"
+      : "Show this thread on its own, over the whole page";
+    panel.inert = threadFocused;
+    applyFrameInert();
+    positionThread();
+  });
+}
+
+// Changing the box's size moves the end of the conversation; a reader who was there stays there.
+// Whether they were is tracked as they scroll, because a window resize has already reflowed the log
+// by the time anything here runs.
+function keepThreadEnd(change) {
+  const atEnd = threadAtEnd;
+  change();
+  if (atEnd) scrollThreadToEnd();
+}
+
+function scrollThreadToEnd() {
+  threadLog.scrollTop = threadLog.scrollHeight;
+  threadAtEnd = true;
+}
+
+function loadThreadSize() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(threadSizeStorageKey) || "{}");
+    const size = {};
+    for (const side of ["width", "height"]) if (Number.isFinite(stored?.[side])) size[side] = stored[side];
+    return size;
+  } catch {
+    return {};
+  }
+}
+
+function saveThreadSize() {
+  try {
+    localStorage.setItem(threadSizeStorageKey, JSON.stringify(threadSize));
+  } catch {
+    // Storage refused only means the next visit fits the conversation again.
+  }
+}
+
+function renderCommentThreads() {
+  const threads = commentThreads();
+  const thread = threads.get(openThreadId);
+  if (!thread) openThreadId = "";
+  threadPopover.hidden = !thread;
+  if (!thread && threadFocused) setThreadFocused(false);
+  if (thread) {
+    markThreadSeen(thread);
+    renderThread(thread);
+  }
+  postCommentThreads(threads);
+}
+
+function renderThread(thread) {
+  threadAnchorLine.innerHTML = anchorHtml(thread.anchor);
+  const html =
+    thread.entries
+      .map((entry) => {
+        const role = entry.role === "agent" ? "agent" : "user";
+        return '<div class="bubble ' + role + '">' + chatBubbleHtml({ ...entry, role }, true) + "</div>";
+      })
+      .join("") +
+    queued
+      .filter((prompt) => prompt.comment_thread === thread.id)
+      .map(
+        (prompt) =>
+          '<div class="bubble user queued"><small>' +
+          (isPromptSending(prompt)
+            ? "Sending\u2026"
+            : 'Not sent <button class="thread-retry" type="button" data-prompt="' +
+              escapeHtml(promptIdentity(prompt)) +
+              '">Try again</button>') +
+          "</small>" +
+          userBubbleTextHtml(prompt, prompt.prompt) +
+          "</div>",
+      )
+      .join("");
+  // Rewriting an unchanged log would reset its scroll and undo an "Image expired" placeholder.
+  if (threadLog.dataset.rendered !== html) {
+    threadLog.dataset.rendered = html;
+    threadLog.innerHTML = html;
+    scrollThreadToEnd();
+    threadFitHeight = 0;
+  }
+  positionThread();
+}
+
+function postCommentThreads(threads, force = false) {
+  const pins = [...threads.values()]
+    .filter((thread) => thread.anchor?.selector)
+    .map((thread) => ({
+      id: thread.id,
+      selector: thread.anchor.selector,
+      count: thread.entries.length,
+      unread: Boolean(thread.repliedAt) && threadsSeen.get(thread.id) !== thread.repliedAt,
+    }));
+  const signature = JSON.stringify([pins, openThreadId]);
+  if (!force && signature === postedCommentThreads) return;
+  postedCommentThreads = signature;
+  postToFrame({ type: "lavish:commentThreads", threads: pins, open: openThreadId });
+}
+
+// The room the box has inside the frame, less what an on-screen keyboard covers. The popover and the
+// frame share one box, so the frame's own coordinates need no translation.
+function threadArea() {
+  const bounds = frame.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const visibleBottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+  const right = bounds.width - THREAD_GAP_PX;
+  const bottom = Math.min(bounds.height, visibleBottom - bounds.top) - THREAD_GAP_PX;
+  return { right, bottom, width: right - THREAD_GAP_PX, height: bottom - THREAD_GAP_PX };
+}
+
+// Beside the element when there is room, else below it, else above it, and always fully on screen.
+// A box the reviewer dragged keeps the place they gave it, measured from the element.
+function positionThread() {
+  if (threadPopover.hidden || typeof frame.getBoundingClientRect !== "function") return;
+  const style = threadPopover.style;
+  if (threadFocused) {
+    for (const property of ["left", "top", "width", "height", "maxHeight"]) style[property] = "";
+    return;
+  }
+  const area = threadArea();
+  const rect = threadAnchorRect;
+  keepThreadEnd(() => {
+    style.width = threadSize.width ? Math.min(threadSize.width, area.width) + "px" : "";
+    const width = threadPopover.offsetWidth;
+    const beside = Boolean(rect) && rect.right + THREAD_GAP_PX + width <= area.right;
+    if (threadSize.height) {
+      style.height = Math.min(threadSize.height, area.height) + "px";
+      style.maxHeight = "none";
+    } else {
+      if (!threadFitHeight && rect !== undefined) {
+        // Grow only into the room beside, below, or above the element, so a long conversation does
+        // not cover what it is about.
+        const room =
+          rect && !beside ? Math.max(area.bottom - rect.bottom, rect.top - THREAD_GAP_PX) - THREAD_GAP_PX : Infinity;
+        threadFitHeight = Math.max(THREAD_FIT_HEIGHT_PX, room);
+      }
+      style.height = "";
+      style.maxHeight = Math.min(threadFitHeight || THREAD_FIT_HEIGHT_PX, area.height) + "px";
+    }
+    const height = threadPopover.offsetHeight;
+    let left = area.right - width;
+    let top = THREAD_GAP_PX;
+    if (threadOffset) {
+      left = (rect?.left || 0) + threadOffset.left;
+      top = (rect?.top || 0) + threadOffset.top;
+    } else if (beside) {
+      left = rect.right + THREAD_GAP_PX;
+      top = rect.top;
+    } else if (rect) {
+      left = rect.right - width;
+      const above = rect.top - THREAD_GAP_PX - height;
+      top = rect.bottom + THREAD_GAP_PX;
+      if (top + height > area.bottom && above >= THREAD_GAP_PX) top = above;
+    }
+    style.left = Math.max(THREAD_GAP_PX, Math.min(left, area.right - width)) + "px";
+    style.top = Math.max(THREAD_GAP_PX, Math.min(top, area.bottom - height)) + "px";
+  });
+}
+
+function refitThread() {
+  threadFitHeight = 0;
+  keepThreadEnd(positionThread);
+}
+
+// An edge or corner resizes the box; the header moves it, except where a press belongs to a button.
+function startThreadDrag(event) {
+  const target = /** @type {HTMLElement | null} */ (event.target);
+  const edge = /** @type {HTMLElement | null} */ (target?.closest?.(".thread-edge") || null);
+  const head = /** @type {HTMLElement | null} */ (
+    (!target?.closest?.("button") && target?.closest?.(".thread-head")) || null
+  );
+  const handle = edge || head;
+  if (!handle || event.button || threadFocused) return;
+  event.preventDefault();
+  threadDrag = {
+    pointerId: event.pointerId,
+    edge: String(edge?.dataset.edge || ""),
+    x: event.clientX,
+    y: event.clientY,
+    left: threadPopover.offsetLeft,
+    top: threadPopover.offsetTop,
+    width: threadPopover.offsetWidth,
+    height: threadPopover.offsetHeight,
+    moved: false,
+  };
+  handle.setPointerCapture?.(event.pointerId);
+}
+
+function moveThreadDrag(event) {
+  if (!threadDrag || event.pointerId !== threadDrag.pointerId) return;
+  const { edge, x, y, left, top, width, height } = threadDrag;
+  const [dx, dy] = [event.clientX - x, event.clientY - y];
+  // A double-click jitters by a pixel or two, and must not pin a size on its way to clearing one.
+  if (!threadDrag.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+  threadDrag.moved = true;
+  // The artifact frame would otherwise swallow the pointer, and the drag with it.
+  document.body.classList.add("thread-dragging");
+  const area = threadArea();
+  const next = { left, top };
+  if (!edge) {
+    // Kept to what is on screen, or the box would lag behind its element when the page scrolls.
+    next.left = Math.max(THREAD_GAP_PX, Math.min(left + dx, area.right - width));
+    next.top = Math.max(THREAD_GAP_PX, Math.min(top + dy, area.bottom - height));
+  }
+  // Pulling past the frame's edge keeps growing the box the other way: `positionThread` shifts it
+  // back inside, so a box pinned near the right edge can still be widened from its corner.
+  if (/[ew]/.test(edge)) {
+    const wanted = width + (edge.includes("e") ? dx : -dx);
+    threadSize.width = Math.round(Math.min(area.width, Math.max(THREAD_MIN_WIDTH_PX, wanted)));
+    if (edge.includes("w")) next.left = left + width - threadSize.width;
+  }
+  if (/[ns]/.test(edge)) {
+    const wanted = height + (edge.includes("s") ? dy : -dy);
+    threadSize.height = Math.round(Math.min(area.height, Math.max(THREAD_MIN_HEIGHT_PX, wanted)));
+    if (edge.includes("n")) next.top = top + height - threadSize.height;
+  }
+  threadOffset = { left: next.left - (threadAnchorRect?.left || 0), top: next.top - (threadAnchorRect?.top || 0) };
+  positionThread();
+}
+
+function endThreadDrag(event) {
+  if (!threadDrag || event.pointerId !== threadDrag.pointerId) return;
+  const resized = threadDrag.moved && threadDrag.edge;
+  threadDrag = null;
+  document.body.classList.remove("thread-dragging");
+  if (resized) saveThreadSize();
+}
+
+function fitThreadToConversation(event) {
+  if (!event.target?.closest?.(".thread-edge")) return;
+  threadSize = {};
+  threadOffset = null;
+  saveThreadSize();
+  refitThread();
+}
+
+function finiteRect(rect) {
+  if (!rect || typeof rect !== "object") return null;
+  const [left, top, right, bottom] = [rect.left, rect.top, rect.right, rect.bottom].map(Number);
+  return [left, top, right, bottom].every(Number.isFinite) ? { left, top, right, bottom } : null;
+}
+
+chatLog.addEventListener("click", (event) => {
+  const target = /** @type {Element | null} */ (event.target);
+  const link = /** @type {HTMLElement | null} */ (target?.closest?.(".thread-link") || null);
+  if (link) openCommentThread(String(link.dataset.thread || ""), { reveal: true });
+});
+threadLog.addEventListener("click", (event) => {
+  const target = /** @type {Element | null} */ (event.target);
+  const retry = /** @type {HTMLElement | null} */ (target?.closest?.(".thread-retry") || null);
+  const prompt = retry && queued.find((item) => promptIdentity(item) === retry.dataset.prompt);
+  if (prompt) submitComment(prompt);
+});
+threadInput.addEventListener("input", saveThreadDraft);
+threadInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  sendThreadReply();
+});
+threadReplyButton.onclick = sendThreadReply;
+threadCloseButton.onclick = closeCommentThread;
+threadFocusButton.onclick = () => {
+  setThreadFocused(!threadFocused);
+  threadInput.focus();
+};
+threadLog.addEventListener("scroll", () => {
+  if (!threadPopover.hidden) threadAtEnd = threadLog.scrollHeight - threadLog.scrollTop - threadLog.clientHeight < 4;
+});
+threadPopover.addEventListener("pointerdown", startThreadDrag);
+threadPopover.addEventListener("pointermove", moveThreadDrag);
+threadPopover.addEventListener("pointerup", endThreadDrag);
+threadPopover.addEventListener("pointercancel", endThreadDrag);
+threadPopover.addEventListener("dblclick", fitThreadToConversation);
 
 function stripInternalPromptFields(prompt) {
   if (!prompt || typeof prompt !== "object") return prompt;
@@ -3171,6 +3658,7 @@ function markSessionEnded() {
   closeRevisionsDrawer();
   renderRevisionLegend();
   closeWhiteboard();
+  closeCommentThread();
   annotationSwitch.disabled = true;
   moreButton.disabled = true;
   chatInput.disabled = true;
@@ -4388,7 +4876,22 @@ window.addEventListener("message", (event) => {
     // Reconcile even if frame load replayed the old mode before this report arrived.
     postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
   }
+  if (msg.type === "lavish:postComment") {
+    postComment(msg.prompt, createPromptIdentity());
+    pulseSheetDock();
+  }
+  if (msg.type === "lavish:openThread") {
+    const thread = String(msg.thread_id || "");
+    if (thread === openThreadId) closeCommentThread();
+    else openCommentThread(thread);
+  }
+  if (msg.type === "lavish:threadAnchor" && msg.thread_id === openThreadId) {
+    threadAnchorRect = finiteRect(msg.rect);
+    positionThread();
+  }
   if (msg.type === "lavish:queuePrompt") {
+    // Only the chrome opens or continues a thread, so a page script cannot write into one.
+    if (msg.prompt && typeof msg.prompt === "object") delete msg.prompt.comment_thread;
     enqueuePrompt(msg.prompt);
     // Queued from inside the artifact, where the closed dock is the only sign it landed.
     pulseSheetDock();
@@ -4726,6 +5229,10 @@ document.addEventListener("keydown", (event) => {
       closeWarningsDrawer({ restoreFocus: true });
     } else if (!moreMenu.hidden) {
       closeMenus();
+    } else if (threadFocused) {
+      setThreadFocused(false);
+    } else if (openThreadId) {
+      closeCommentThread();
     } else if (sheetOpen && isMobileSheet()) {
       setSheetOpen(false);
     } else {
@@ -4751,6 +5258,7 @@ frame.addEventListener("load", () => {
   postToFrame({ type: "lavish:restoreScroll", x: lastScroll.x, y: lastScroll.y });
   if (lastReviewState) postToFrame({ type: "lavish:restoreReviewState", state: lastReviewState });
   postQueuedAnchors(true);
+  postCommentThreads(commentThreads(), true);
   if (overlayIndex !== null) {
     inlineWhiteboardChannels.delete(overlayIndex);
     postToFrame({ type: "lavish:suspendWhiteboard", diagramIndex: overlayIndex });
@@ -4818,6 +5326,7 @@ events.set("agent-reply", (data) => {
     ...(data.at ? { at: String(data.at) } : {}),
   };
   if (addChat(entry)) displayedChat.push(entry);
+  renderCommentThreads();
   noteAgentReply(entry.text);
 });
 events.set("chat-sync", (data) => {

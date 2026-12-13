@@ -96,6 +96,12 @@ None required for the automatic path. `lavish-axi poll`, `reply`, and the `/api/
 shapes. Two guidance strings gain one sentence each: `reply --help` and the poll `--agent-reply` row
 in README say that a reply marks every request delivered to you as Done.
 
+## Comments
+
+A comment (`comment_thread`) asks for an answer, not an edit, so its row has two steps: 👀 Seen and
+✅ Done. An artifact change never stamps it. Done means there is an answer in its thread: a reply in
+that thread stamps it, and an ordinary reply, which answers the change requests, does not.
+
 ## Transcripts from before receipts
 
 The positional rule is only true for sessions the receipt code has written from the start. An

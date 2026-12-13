@@ -19,6 +19,7 @@ import {
   boundStoredChat,
   chatEntryForPrompt,
   collectChatAckIds,
+  commentThreadEntries,
   markPreReceipt,
   normalizePromptId,
   stampDelivered,
@@ -310,6 +311,12 @@ export class SessionStore {
     const userMessages = restoring
       ? []
       : acceptedPrompts.map((prompt) => chatEntryForPrompt(prompt, at)).filter(Boolean);
+    // A follow-up is about whatever its thread was opened on, so it takes that anchor as stored
+    // rather than one rebuilt from the little the chrome sends back.
+    for (const entry of userMessages) {
+      const anchor = commentThreadEntries(session.chat, entry.comment_thread).find((item) => item.anchor)?.anchor;
+      if (anchor) entry.anchor = anchor;
+    }
     const existingPrompts = Array.isArray(session.prompts) ? session.prompts : [];
     const storedPrompts = restoring ? acceptedPrompts : acceptedPrompts.map(agentFacingPrompt);
     session.prompts = restoring ? [...storedPrompts, ...existingPrompts] : [...existingPrompts, ...storedPrompts];
@@ -325,9 +332,12 @@ export class SessionStore {
     }
     session.pending_prompts = session.prompts.length;
     const restoredSnapshot = String(payload.domSnapshot || payload.dom_snapshot || "");
-    if (!restoring || (existingPrompts.length === 0 && !session.dom_snapshot)) {
-      session.dom_snapshot = restoredSnapshot;
-    }
+    // A comment is sent on its own and without a snapshot, so it must not erase the one that came
+    // with feedback still waiting for a poll, nor count as newer feedback when a batch is restored.
+    const keepsSnapshot = restoring
+      ? !existingPrompts.every(isCommentPrompt) || Boolean(session.dom_snapshot)
+      : !restoredSnapshot && acceptedPrompts.length > 0 && acceptedPrompts.every(isCommentPrompt);
+    if (!keepsSnapshot) session.dom_snapshot = restoredSnapshot;
     session.status =
       shouldEndSession || alreadyEnded
         ? "ended"
@@ -707,7 +717,13 @@ export class SessionStore {
     });
   }
 
-  async addAgentReply(key, text, { requireOpen = false } = {}) {
+  // Whether `thread` names a comment thread in this session; null when there is no session.
+  async hasCommentThread(key, thread) {
+    const session = await this.findByKey(key);
+    return session ? commentThreadEntries(session.chat, thread).length > 0 : null;
+  }
+
+  async addAgentReply(key, text, { requireOpen = false, thread = "" } = {}) {
     return this.runExclusive(async () => {
       const state = await this.readState();
       const session = state.sessions[key];
@@ -718,8 +734,12 @@ export class SessionStore {
       const at = new Date().toISOString();
       // Done (docs/delivery-acks.md): the reply answers what the agent has seen. Stamped in the same
       // write as the reply, with the reply's own time, and never on an entry no poll has delivered.
-      stampDone(session.chat, at, normalizeRevision(session.closed_delivery_seq));
-      session.chat = [...(session.chat || []), { role: "agent", text: String(text || ""), at }];
+      const closedSeq = normalizeRevision(session.closed_delivery_seq);
+      const replyThread = normalizePromptId(thread);
+      stampDone(session.chat, at, closedSeq, replyThread);
+      const entry = { role: "agent", text: String(text || ""), at };
+      if (replyThread) entry.comment_thread = replyThread;
+      session.chat = [...(session.chat || []), entry];
       applyTranscriptBound(session);
       session.chat_revision = normalizeRevision(session.chat_revision) + 1;
       session.updated_at = at;
@@ -854,11 +874,17 @@ function normalizePrompt(prompt) {
   };
   const promptId = normalizePromptId(prompt.prompt_id);
   if (promptId) normalized.prompt_id = promptId;
+  const thread = normalizePromptId(prompt.comment_thread);
+  if (thread) normalized.comment_thread = thread;
   const target = normalizeTarget(prompt.target);
   if (target) normalized.target = target;
   const { refs, malformed } = normalizeAttachmentRefs(prompt.attachments);
   if (refs.length > 0) normalized.attachments = refs;
   return { prompt: normalized, malformed };
+}
+
+function isCommentPrompt(prompt) {
+  return Boolean(prompt?.comment_thread);
 }
 
 // Settlement identity is transcript-owned. The agent-facing prompt list must not carry it:

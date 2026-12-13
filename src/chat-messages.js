@@ -469,6 +469,8 @@ export function chatEntryForPrompt(prompt, at) {
   if (!text && attachments.length === 0 && !promptId && !anchor) return null;
   const entry = { role: "user", kind, text, at: String(at || new Date().toISOString()) };
   if (promptId) entry.prompt_id = promptId;
+  const thread = normalizePromptId(prompt.comment_thread);
+  if (thread) entry.comment_thread = thread;
   if (anchor) entry.anchor = anchor;
   if (attachments.length) entry.attachments = attachments;
   return entry;
@@ -616,12 +618,29 @@ function isOpenDelivery(entry, closedSeq) {
   return isUserEntry(entry) && Boolean(entry.delivered_at) && !entry.done_at && entry.delivered_seq > closedSeq;
 }
 
+// Comment threads. A comment is a user entry carrying `comment_thread`: it asks for an answer, never
+// for an edit, and the agent's answer carries the same id. A thread has no record of its own - it is
+// the entries that name it - so it lives, syncs, and is evicted with the transcript.
+export function commentThreadEntries(chat, thread) {
+  const id = normalizePromptId(thread);
+  if (!id || !Array.isArray(chat)) return [];
+  return chat.filter((entry) => entry && typeof entry === "object" && entry.comment_thread === id);
+}
+
+// Whether the latest delivery still has something the agent has not answered.
+export function hasUnansweredDelivery(chat, seq, closedSeq = 0) {
+  return (Array.isArray(chat) ? chat : []).some(
+    (entry) => entry?.delivered_seq === seq && isOpenDelivery(entry, closedSeq),
+  );
+}
+
 // The artifact changed after a delivery: the agent is working on what it was handed. Only the first
 // change after delivery is evidence; later saves add nothing. An entry already answered stays Done.
+// A comment asks for no edit, so an edit says nothing about it.
 export function stampWorking(chat, at, closedSeq = 0) {
   let changed = false;
   for (const entry of Array.isArray(chat) ? chat : []) {
-    if (!isOpenDelivery(entry, closedSeq) || entry.working_at) continue;
+    if (!isOpenDelivery(entry, closedSeq) || entry.working_at || entry.comment_thread) continue;
     entry.working_at = String(at);
     changed = true;
   }
@@ -629,11 +648,13 @@ export function stampWorking(chat, at, closedSeq = 0) {
 }
 
 // An agent reply answers everything the agent has seen this round. An entry that was sent but never
-// delivered is not done - the agent has not read it - and stays for the next poll.
-export function stampDone(chat, at, closedSeq = 0) {
+// delivered is not done - the agent has not read it - and stays for the next poll. A reply in a
+// comment thread answers that thread alone, and an ordinary reply answers no comment: the reviewer
+// reads Done on a comment as "there is an answer in this thread".
+export function stampDone(chat, at, closedSeq = 0, thread = "") {
   let changed = false;
   for (const entry of Array.isArray(chat) ? chat : []) {
-    if (!isOpenDelivery(entry, closedSeq)) continue;
+    if (!isOpenDelivery(entry, closedSeq) || (entry.comment_thread || "") !== thread) continue;
     entry.done_at = String(at);
     changed = true;
   }

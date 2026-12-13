@@ -1277,7 +1277,7 @@ export function createArtifactSdk(
     setMermaidFrozen(annotationMode);
   }
 
-  function queuePrompt(prompt, options = {}) {
+  function buildPrompt(prompt, options) {
     const originElement = options.element || document.activeElement || document.body;
     /** @type {{ uid: string, prompt: string, selector: string, tag: string, text: string, target?: unknown, attachments?: Array<{ id: string, name?: string }>, _lavishQueueKey?: string }} */
     const item = {
@@ -1306,9 +1306,130 @@ export function createArtifactSdk(
       if (attachments.length) item.attachments = attachments;
     }
 
+    return item;
+  }
+
+  function queuePrompt(prompt, options = {}) {
+    const item = buildPrompt(prompt, options);
     if (options.element) rememberQueuedAnchor(item, options.element);
     postArtifactMessage("lavish:queuePrompt", { prompt: item });
   }
+
+  // A comment opens a conversation about the element instead of asking for a change. The chrome
+  // sends it at once and on its own, so it never waits behind queued notes.
+  function postComment(prompt, options) {
+    postArtifactMessage("lavish:postComment", { prompt: buildPrompt(prompt, options) });
+  }
+
+  // ---- Comment pins ----
+  // A pin marks an element that has a comment thread and opens it. The chrome owns the threads and
+  // sends only their ids, selectors, and counts: the conversation itself never enters this document,
+  // for the same reason queued note text does not.
+  let commentThreads = [];
+  let openThread = "";
+  let postedThreadAnchor = "";
+  let pinFrame = 0;
+  const pins = new Map();
+  const pinObserved = new Set();
+  const pinObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => schedulePinLayout()) : null;
+
+  function setCommentThreads(threads, open) {
+    commentThreads = Array.isArray(threads) ? threads : [];
+    openThread = String(open || "");
+    postedThreadAnchor = "";
+    const ids = new Set(commentThreads.map((thread) => thread.id));
+    for (const [id, pin] of pins) {
+      if (ids.has(id)) continue;
+      pin.remove();
+      pins.delete(id);
+    }
+    for (const thread of commentThreads) {
+      let pin = pins.get(thread.id);
+      if (!pin) {
+        pin = document.createElement("button");
+        pin.type = "button";
+        pin.hidden = true;
+        pin.onclick = () => postArtifactMessage("lavish:openThread", { thread_id: thread.id });
+        ensureShadow().appendChild(pin);
+        pins.set(thread.id, pin);
+      }
+      pin.className = "lavish-pin" + (thread.unread ? " is-unread" : "") + (thread.id === openThread ? " is-open" : "");
+      pin.textContent = String(thread.count);
+      const label =
+        "Comment thread, " +
+        thread.count +
+        (thread.count === 1 ? " message" : " messages") +
+        (thread.unread ? ", new reply" : "");
+      pin.setAttribute("aria-label", label);
+      pin.title = label;
+    }
+    schedulePinLayout();
+  }
+
+  function schedulePinLayout() {
+    if (pinFrame || !commentThreads.length) return;
+    pinFrame = window.requestAnimationFrame(layoutPins);
+  }
+
+  // The element's box, or null when the reviewer cannot see where a pin on it would sit: the
+  // element is gone or not rendered, or its corner is scrolled out of a container that clips it.
+  function pinnedRect(el) {
+    const rect = el ? el.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    for (let node = el.parentElement; node && node !== document.body; node = node.parentElement) {
+      if (window.getComputedStyle(node).overflow === "visible") continue;
+      const clip = node.getBoundingClientRect();
+      if (rect.top < clip.top - 1 || rect.top > clip.bottom || rect.left > clip.right) return null;
+    }
+    return rect;
+  }
+
+  // Starting to observe an element always calls back once, so an element already observed is left
+  // alone: observing it again on every layout would schedule the next layout forever.
+  function observePinned(elements) {
+    for (const el of pinObserved) {
+      if (elements.has(el)) continue;
+      pinObserver?.unobserve(el);
+      pinObserved.delete(el);
+    }
+    for (const el of elements) {
+      if (pinObserved.has(el)) continue;
+      pinObserved.add(el);
+      pinObserver?.observe(el);
+    }
+  }
+
+  function layoutPins() {
+    pinFrame = 0;
+    const placed = new Map();
+    const observed = new Set(/** @type {Element[]} */ ([document.documentElement]));
+    for (const thread of commentThreads) {
+      const pin = pins.get(thread.id);
+      const el = safeQuerySelector(thread.selector);
+      if (el) observed.add(el);
+      const rect = pinnedRect(el);
+      pin.hidden = !rect;
+      if (rect) {
+        // Threads on one element sit side by side, the first at its top-right corner.
+        const index = placed.get(el) || 0;
+        placed.set(el, index + 1);
+        const left = Math.min(rect.right - 12, window.innerWidth - 32) - index * 28;
+        pin.style.left = Math.max(4, left) + "px";
+        pin.style.top = (rect.top >= 0 ? Math.max(4, rect.top - 12) : rect.top - 12) + "px";
+      }
+      if (thread.id === openThread) {
+        const anchor = rect ? { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom } : null;
+        const signature = JSON.stringify(anchor);
+        if (signature === postedThreadAnchor) continue;
+        postedThreadAnchor = signature;
+        postArtifactMessage("lavish:threadAnchor", { thread_id: thread.id, rect: anchor });
+      }
+    }
+    observePinned(observed);
+  }
+  // Capture, because scrolling inside a nested container does not bubble.
+  window.addEventListener("scroll", schedulePinLayout, { capture: true, passive: true });
+  window.addEventListener("resize", schedulePinLayout);
 
   function sendQueuedPrompts() {
     postArtifactMessage("lavish:sendQueuedPrompts");
@@ -2298,7 +2419,7 @@ export function createArtifactSdk(
       shadow.addEventListener(type, (event) => event.stopPropagation());
     }
     const style = document.createElement("style");
-    style.textContent = `:host{all:initial;position:fixed;z-index:2147483647;left:0;top:0;color-scheme:dark;--ink-900:#0f1115;--ink-800:#11141a;--ink-700:#171a21;--ink-600:#1c212b;--steel-700:#2a2f3a;--steel-600:#303745;--steel-500:#3c4557;--steel-400:#8c96aa;--steel-300:#aeb6c6;--steel-200:#b9c0cf;--steel-100:#d8deea;--cream-50:#fffbf3;--cream-100:#f7f3ea;--cream-200:#e8e1cf;--brass-500:#f4c95d;--brass-400:#ffd877;--brass-ink:#17130a;--bg:var(--ink-900);--bg-panel:var(--ink-800);--bg-elevated:var(--ink-600);--fg:var(--cream-100);--fg-faint:var(--steel-300);--border:var(--steel-600);--accent:#f4c95d;--accent-hover:#ffd877;--font-sans:Geist,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;--font-mono:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--radius-md:10px;--radius-xl:14px;--shadow-floating:0 20px 70px rgba(0,0,0,.35);font-family:var(--font-sans)}*{box-sizing:border-box}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.lavish-text-highlight{position:fixed;pointer-events:none;background:rgba(244,201,93,.28);border-radius:2px;box-shadow:0 0 0 1px rgba(244,201,93,.45)}.lavish-annotation-card{position:fixed;width:min(320px,calc(100vw - 24px));padding:12px;border-radius:var(--radius-xl);background:var(--bg-panel);color:var(--fg);border:1px solid var(--accent);box-shadow:var(--shadow-floating);font:14px/1.4 var(--font-sans)}.lavish-heading{font-weight:700;margin-bottom:6px}.lavish-annotation-card textarea{width:100%;min-height:86px;resize:vertical;border-radius:var(--radius-md);border:1px solid var(--border);background:var(--bg);color:var(--fg);padding:9px;font:inherit;font-family:var(--font-sans)}.lavish-annotation-card textarea::placeholder{color:var(--fg-faint)}.lavish-annotation-card .lavish-hint{margin-top:6px;font-size:11px;color:var(--fg-faint)}.lavish-annotation-card .lavish-hint-alert{color:#ff9d7a;font-weight:700}.lavish-annotation-card .lavish-row{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}.lavish-annotation-card button{border:0;border-radius:var(--radius-md);padding:8px 10px;font-family:var(--font-sans);font-size:13px;font-weight:700;cursor:pointer}.lavish-annotation-card button:active{opacity:.85}.lavish-annotation-card .lavish-send{background:var(--accent);color:var(--brass-ink)}.lavish-annotation-card .lavish-send:hover{background:var(--accent-hover)}.lavish-annotation-card .lavish-cancel{background:var(--steel-700);color:var(--fg)}.lavish-annotation-card.is-dropping{outline:2px dashed var(--accent);outline-offset:3px}.lavish-attachments{display:flex;flex-direction:column;gap:6px;margin-top:8px;max-height:176px;overflow-y:auto}.lavish-attachment-chip{display:flex;align-items:center;gap:8px;padding:6px;border-radius:var(--radius-md);background:var(--bg);border:1px solid var(--border)}.lavish-attachment-chip.is-error{border-color:#e0623d}.lavish-attachment-thumb{width:32px;height:32px;border-radius:6px;object-fit:cover;background:var(--ink-700);flex:0 0 auto}.lavish-attachment-thumb-empty{display:inline-block}.lavish-attachment-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}.lavish-attachment-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lavish-attachment-status{font-size:11px;color:var(--fg-faint)}.lavish-attachment-status-error{color:#ff9d7a}.lavish-attachment-retry{flex:0 0 auto;padding:4px 8px;font-size:11px;font-weight:700;border-radius:8px;background:var(--steel-700);color:var(--fg);cursor:pointer;border:0}.lavish-attachment-remove{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0!important;border-radius:50%;background:transparent;color:rgba(255,255,255,.85);cursor:pointer;border:0}.lavish-attachment-remove:hover{background:rgba(255,255,255,.14);color:#fff}.lavish-attach-row{margin-top:8px}.lavish-attach{display:inline-flex;align-items:center;gap:6px;padding:6px 9px!important;background:var(--steel-700)!important;color:var(--fg)!important;font-size:12px!important}.lavish-attach:hover{background:var(--steel-600)!important}.lavish-reveal-marker{position:fixed;pointer-events:none;border:2px solid var(--accent);border-radius:4px;box-shadow:0 0 0 4px rgba(244,201,93,.22);animation:lavish-reveal-pulse 2.4s var(--ease,ease-out) forwards}@keyframes lavish-reveal-pulse{0%{opacity:0}12%{opacity:1}70%{opacity:1}100%{opacity:0}}`;
+    style.textContent = `:host{all:initial;position:fixed;z-index:2147483647;left:0;top:0;color-scheme:dark;--ink-900:#0f1115;--ink-800:#11141a;--ink-700:#171a21;--ink-600:#1c212b;--steel-700:#2a2f3a;--steel-600:#303745;--steel-500:#3c4557;--steel-400:#8c96aa;--steel-300:#aeb6c6;--steel-200:#b9c0cf;--steel-100:#d8deea;--cream-50:#fffbf3;--cream-100:#f7f3ea;--cream-200:#e8e1cf;--brass-500:#f4c95d;--brass-400:#ffd877;--brass-ink:#17130a;--bg:var(--ink-900);--bg-panel:var(--ink-800);--bg-elevated:var(--ink-600);--fg:var(--cream-100);--fg-faint:var(--steel-300);--border:var(--steel-600);--accent:#f4c95d;--accent-hover:#ffd877;--font-sans:Geist,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;--font-mono:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--radius-md:10px;--radius-xl:14px;--shadow-floating:0 20px 70px rgba(0,0,0,.35);font-family:var(--font-sans)}*{box-sizing:border-box}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.lavish-text-highlight{position:fixed;pointer-events:none;background:rgba(244,201,93,.28);border-radius:2px;box-shadow:0 0 0 1px rgba(244,201,93,.45)}.lavish-pin{position:fixed;min-width:24px;height:24px;padding:0 6px;border:2px solid var(--bg);border-radius:12px 12px 12px 3px;background:var(--steel-100);color:var(--ink-900);font:700 12px/20px var(--font-sans);cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.35)}.lavish-pin[hidden]{display:none}.lavish-pin.is-unread,.lavish-pin.is-open{background:var(--accent);color:var(--brass-ink)}.lavish-pin.is-unread::after{content:"";position:absolute;top:-4px;right:-4px;width:9px;height:9px;border-radius:50%;background:#f06464;border:2px solid var(--bg);box-sizing:content-box}.lavish-annotation-card{z-index:1;position:fixed;width:min(320px,calc(100vw - 24px));padding:12px;border-radius:var(--radius-xl);background:var(--bg-panel);color:var(--fg);border:1px solid var(--accent);box-shadow:var(--shadow-floating);font:14px/1.4 var(--font-sans)}.lavish-heading{font-weight:700;margin-bottom:6px}.lavish-annotation-card textarea{width:100%;min-height:86px;resize:vertical;border-radius:var(--radius-md);border:1px solid var(--border);background:var(--bg);color:var(--fg);padding:9px;font:inherit;font-family:var(--font-sans)}.lavish-annotation-card textarea::placeholder{color:var(--fg-faint)}.lavish-annotation-card .lavish-hint{margin-top:6px;font-size:11px;color:var(--fg-faint)}.lavish-annotation-card .lavish-hint-alert{color:#ff9d7a;font-weight:700}.lavish-annotation-card .lavish-row{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}.lavish-annotation-card button{border:0;border-radius:var(--radius-md);padding:8px 10px;font-family:var(--font-sans);font-size:13px;font-weight:700;cursor:pointer}.lavish-annotation-card button:active{opacity:.85}.lavish-annotation-card .lavish-send{background:var(--accent);color:var(--brass-ink)}.lavish-annotation-card .lavish-send:hover{background:var(--accent-hover)}.lavish-annotation-card .lavish-comment{background:transparent;color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}.lavish-annotation-card .lavish-cancel{background:var(--steel-700);color:var(--fg)}.lavish-annotation-card.is-dropping{outline:2px dashed var(--accent);outline-offset:3px}.lavish-attachments{display:flex;flex-direction:column;gap:6px;margin-top:8px;max-height:176px;overflow-y:auto}.lavish-attachment-chip{display:flex;align-items:center;gap:8px;padding:6px;border-radius:var(--radius-md);background:var(--bg);border:1px solid var(--border)}.lavish-attachment-chip.is-error{border-color:#e0623d}.lavish-attachment-thumb{width:32px;height:32px;border-radius:6px;object-fit:cover;background:var(--ink-700);flex:0 0 auto}.lavish-attachment-thumb-empty{display:inline-block}.lavish-attachment-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}.lavish-attachment-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lavish-attachment-status{font-size:11px;color:var(--fg-faint)}.lavish-attachment-status-error{color:#ff9d7a}.lavish-attachment-retry{flex:0 0 auto;padding:4px 8px;font-size:11px;font-weight:700;border-radius:8px;background:var(--steel-700);color:var(--fg);cursor:pointer;border:0}.lavish-attachment-remove{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0!important;border-radius:50%;background:transparent;color:rgba(255,255,255,.85);cursor:pointer;border:0}.lavish-attachment-remove:hover{background:rgba(255,255,255,.14);color:#fff}.lavish-attach-row{margin-top:8px}.lavish-attach{display:inline-flex;align-items:center;gap:6px;padding:6px 9px!important;background:var(--steel-700)!important;color:var(--fg)!important;font-size:12px!important}.lavish-attach:hover{background:var(--steel-600)!important}.lavish-reveal-marker{position:fixed;pointer-events:none;border:2px solid var(--accent);border-radius:4px;box-shadow:0 0 0 4px rgba(244,201,93,.22);animation:lavish-reveal-pulse 2.4s var(--ease,ease-out) forwards}@keyframes lavish-reveal-pulse{0%{opacity:0}12%{opacity:1}70%{opacity:1}100%{opacity:0}}`;
     shadow.appendChild(style);
     return shadow;
   }
@@ -2389,8 +2510,12 @@ export function createArtifactSdk(
       '" multiple hidden></div>' +
       '<div class="lavish-hint">Enter to queue &middot; ' +
       sendNowHint +
-      "+Enter to send &middot; paste or drop an image" +
-      '</div><div class="lavish-row"><button class="lavish-cancel" type="button">Cancel</button><button class="lavish-send" type="button">Queue</button></div>';
+      "+Enter to send &middot; " +
+      (isApplePlatform() ? "⌥" : "Alt") +
+      "+Enter to comment &middot; paste or drop an image" +
+      '</div><div class="lavish-row"><button class="lavish-cancel" type="button">Cancel</button>' +
+      '<button class="lavish-comment" type="button" title="Ask or discuss. Sent now; the agent replies without changing anything.">Comment</button>' +
+      '<button class="lavish-send" type="button" title="Ask for a change. Waits in the queue until you send it.">Queue</button></div>';
     root.appendChild(card);
 
     // Clamp the card fully inside the viewport. Called again whenever its height
@@ -2408,11 +2533,13 @@ export function createArtifactSdk(
     const textarea = /** @type {HTMLTextAreaElement | null} */ (card.querySelector("textarea"));
     const cancelButton = /** @type {HTMLButtonElement | null} */ (card.querySelector(".lavish-cancel"));
     const sendButton = /** @type {HTMLButtonElement | null} */ (card.querySelector(".lavish-send"));
+    const commentButton = /** @type {HTMLButtonElement | null} */ (card.querySelector(".lavish-comment"));
     const attachmentsList = /** @type {HTMLDivElement | null} */ (card.querySelector("[data-attachments]"));
     const attachButton = /** @type {HTMLButtonElement | null} */ (card.querySelector(".lavish-attach"));
     const attachInput = /** @type {HTMLInputElement | null} */ (card.querySelector(".lavish-attach-input"));
     const attachNotice = /** @type {HTMLDivElement | null} */ (card.querySelector(".lavish-hint"));
-    if (!textarea || !cancelButton || !sendButton || !attachmentsList || !attachButton || !attachInput) return;
+    if (!textarea || !cancelButton || !commentButton || !sendButton) return;
+    if (!attachmentsList || !attachButton || !attachInput) return;
 
     // The card has one notice line, shared by the neutral keyboard hint and by
     // attachment problems (the count cap, a stalled upload, a failed one). A rejected
@@ -2432,6 +2559,11 @@ export function createArtifactSdk(
     };
     const attachments = makeAttachmentsController(attachmentsList, { notify, onLayout: positionCard });
     activeAttachments = attachments;
+
+    const EMPTY_COMMENT_NOTICE = "Write your comment first, then send it.";
+    textarea.addEventListener("input", () => {
+      if (attachNotice?.textContent === EMPTY_COMMENT_NOTICE) notify("");
+    });
 
     attachButton.onclick = () => attachInput.click();
     attachInput.addEventListener("change", () => {
@@ -2469,14 +2601,14 @@ export function createArtifactSdk(
       }
     });
 
-    // Try to queue the card. Returns true only if a prompt was actually queued, so
+    // Try to queue the card, or post it as a comment. Returns true only if a prompt was actually queued, so
     // the caller knows whether a follow-up "send now" should fire. Gates on any
     // still-uploading attachment (R2.4): queuing then would silently drop it, so we
     // keep the card open and tell the user to wait instead. Also gates on any errored
     // attachment (W2): collectReady drops errors and closeCard tears down the card, so
     // queuing would discard the failed image and its retry/remove UI - keep the card
     // open so the user can retry or explicitly remove it first.
-    function tryQueue() {
+    function tryQueue({ comment = false } = {}) {
       if (attachments.hasPending()) {
         attachments.setQueueBlocked(true);
         return false;
@@ -2488,17 +2620,31 @@ export function createArtifactSdk(
       attachments.setQueueBlocked(false);
       const prompt = textarea.value.trim();
       const readyAttachments = attachments.collectReady();
+      // Comment sits beside Cancel, so an empty one is a slip: keep the card and the caret where they
+      // are rather than tearing down the box the reviewer is about to type in.
+      if (comment && !prompt && !readyAttachments.length) {
+        notify(EMPTY_COMMENT_NOTICE);
+        textarea.focus();
+        return false;
+      }
       // Allow an image-only annotation (the element/target still identifies what it
       // refers to), but never queue an empty card.
       if (prompt || readyAttachments.length) {
-        queuePrompt(prompt, { ...c, queueKey: "", attachments: readyAttachments });
-        rememberQueuedAnchor(c, target);
+        if (comment) {
+          postComment(prompt, { ...c, queueKey: "", attachments: readyAttachments });
+        } else {
+          queuePrompt(prompt, { ...c, queueKey: "", attachments: readyAttachments });
+          rememberQueuedAnchor(c, target);
+        }
       }
       closeCard();
       return true;
     }
 
     cancelButton.onclick = closeCard;
+    commentButton.onclick = () => {
+      tryQueue({ comment: true });
+    };
     sendButton.onclick = () => {
       tryQueue();
     };
@@ -2506,6 +2652,10 @@ export function createArtifactSdk(
       // WebKit fires compositionend before the IME-confirming keydown, leaving only keyCode 229 to mark it.
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
         event.preventDefault();
+        if (event.altKey) {
+          tryQueue({ comment: true });
+          return;
+        }
         const sendNow = (event.ctrlKey || event.metaKey) && (!!textarea.value.trim() || attachments.hasReady());
         const queued = tryQueue();
         // postMessage delivery is ordered, so the queued prompt lands before the send.
@@ -2587,6 +2737,7 @@ export function createArtifactSdk(
     if (msg.type === "lavish:queuedAnchors") {
       queuedAnchorSelectors = new Set(Array.isArray(msg.selectors) ? msg.selectors.map(String) : []);
     }
+    if (msg.type === "lavish:commentThreads") setCommentThreads(msg.threads, msg.open);
     if (msg.type === "lavish:annotateElement" && annotationMode) {
       const queued = queuedAnchorElements.get(msg.selector)?.deref();
       const target = queued && queued.isConnected !== false ? queued : safeQuerySelector(msg.selector);
@@ -2770,7 +2921,10 @@ export function createArtifactSdk(
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", enhanceMermaid, { once: true });
   }
-  const mermaidObserver = new MutationObserver(() => scheduleMermaidEnhance());
+  const mermaidObserver = new MutationObserver(() => {
+    scheduleMermaidEnhance();
+    schedulePinLayout();
+  });
   mermaidObserver.observe(document.documentElement, { childList: true, subtree: true });
 
   // Report the agent-declared revision registry so the chrome can offer its

@@ -1434,3 +1434,84 @@ test("setDocumentMeta forwards null to restore, omits unset fields and drops non
     [{ title: null }, {}, {}],
   );
 });
+
+test("the card's Comment button posts a comment and queues nothing", () => {
+  const sdk = bootSdk();
+  const target = appendTo(sdk.body, cell("h1", "Plan"));
+  sdk.click(target);
+  const card = sdk.card();
+  card.querySelector("textarea").value = "Why this order?";
+  card.querySelector(".lavish-comment").onclick();
+
+  const posted = sdk.posted.filter((message) => /postComment|queuePrompt|sendQueued/.test(message.type));
+  assert.deepEqual(
+    posted.map((message) => [message.type, message.prompt.prompt, message.prompt.tag]),
+    [["lavish:postComment", "Why this order?", "h1"]],
+  );
+});
+
+test("Alt+Enter comments and plain Enter still queues", () => {
+  for (const { altKey, type } of [
+    { altKey: true, type: "lavish:postComment" },
+    { altKey: false, type: "lavish:queuePrompt" },
+  ]) {
+    const sdk = bootSdk();
+    sdk.click(appendTo(sdk.body, cell("h1", "Plan")));
+    const textarea = sdk.card().querySelector("textarea");
+    textarea.value = "Why?";
+    const keydown = textarea.listeners.find((listener) => listener.type === "keydown");
+    keydown.handler({ key: "Enter", altKey, preventDefault() {} });
+    const sent = sdk.posted.filter((message) => /postComment|queuePrompt/.test(message.type));
+    assert.deepEqual(
+      sent.map((message) => message.type),
+      [type],
+    );
+  }
+});
+
+test("commenting from an empty card keeps it open and says why", () => {
+  for (const press of [
+    (card) => card.querySelector(".lavish-comment").onclick(),
+    (card) =>
+      card
+        .querySelector("textarea")
+        .listeners.find((listener) => listener.type === "keydown")
+        .handler({ key: "Enter", altKey: true, preventDefault() {} }),
+  ]) {
+    const sdk = bootSdk();
+    sdk.click(appendTo(sdk.body, cell("h1", "Plan")));
+    const card = sdk.card();
+    let removed = false;
+    card.remove = () => {
+      removed = true;
+    };
+    press(card);
+
+    assert.equal(sdk.posted.filter((message) => /postComment|queuePrompt/.test(message.type)).length, 0);
+    assert.match(card.querySelector(".lavish-hint").textContent, /Write your comment first/);
+    assert.equal(removed, false);
+  }
+});
+
+test("a comment pin opens its thread and goes away with it", () => {
+  const sdk = bootSdk();
+  const pins = () =>
+    sdk.document.documentElement.children
+      .flatMap((child) => child.shadowRoot?.children || [])
+      .filter((child) => String(child.className).startsWith("lavish-pin"));
+
+  sdk.sendChromeMessage({
+    type: "lavish:commentThreads",
+    threads: [{ id: "thread-a", selector: "h1", count: 2, unread: true }],
+    open: "",
+  });
+  assert.equal(pins().length, 1);
+  assert.match(pins()[0].className, /is-unread/);
+  assert.equal(pins()[0].getAttribute("aria-label"), "Comment thread, 2 messages, new reply");
+  pins()[0].onclick();
+  const opened = sdk.posted.at(-1);
+  assert.deepEqual([opened.type, opened.thread_id], ["lavish:openThread", "thread-a"]);
+
+  sdk.sendChromeMessage({ type: "lavish:commentThreads", threads: [], open: "" });
+  assert.equal(pins().length, 0);
+});

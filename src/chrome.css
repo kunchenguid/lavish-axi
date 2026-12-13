@@ -1108,6 +1108,240 @@ body.lavish {
   min-height: 0;
   background: #fff;
   overflow: hidden;
+  position: relative;
+}
+/* A comment thread floats over the artifact beside the element it is about. */
+.thread {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: min(440px, calc(100% - 24px));
+  max-height: min(460px, calc(100% - 24px));
+  padding: 12px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-xl);
+  background: var(--bg-panel);
+  color: var(--fg);
+  box-shadow: var(--shadow-floating);
+}
+.thread[hidden] {
+  display: none;
+}
+/* Focus mode: the thread alone, over the artifact and the conversation but under the bar's menus. */
+.thread.is-focused {
+  position: fixed;
+  z-index: 35;
+  top: calc(var(--vv-top, 0px) + var(--bar-h));
+  right: 0;
+  left: 0;
+  width: auto;
+  height: calc(var(--vv-height, 100vh) - var(--bar-h));
+  max-height: none;
+  padding: 20px 24px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.thread.is-focused .thread-log {
+  gap: 12px;
+  font-size: 15px;
+  line-height: 1.6;
+}
+.thread.is-focused .bubble.agent {
+  max-width: 100%;
+}
+.thread.is-focused textarea {
+  min-height: 84px;
+}
+.thread-edge {
+  position: absolute;
+  z-index: 1;
+  touch-action: none;
+}
+.thread.is-focused .thread-edge {
+  display: none;
+}
+.thread-edge-n,
+.thread-edge-s {
+  right: 0;
+  left: 0;
+  height: 7px;
+  cursor: ns-resize;
+}
+.thread-edge-e,
+.thread-edge-w {
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: ew-resize;
+}
+.thread-edge-ne,
+.thread-edge-nw,
+.thread-edge-sw,
+.thread-edge-se {
+  width: 14px;
+  height: 14px;
+}
+.thread-edge-ne,
+.thread-edge-sw {
+  cursor: nesw-resize;
+}
+.thread-edge-nw,
+.thread-edge-se {
+  cursor: nwse-resize;
+}
+.thread-edge-n,
+.thread-edge-ne,
+.thread-edge-nw {
+  top: -2px;
+}
+.thread-edge-s,
+.thread-edge-sw,
+.thread-edge-se {
+  bottom: -2px;
+}
+.thread-edge-e,
+.thread-edge-ne,
+.thread-edge-se {
+  right: -2px;
+}
+.thread-edge-w,
+.thread-edge-nw,
+.thread-edge-sw {
+  left: -2px;
+}
+.thread-edge-se::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid var(--accent);
+  border-bottom: 2px solid var(--accent);
+  border-bottom-right-radius: 5px;
+}
+body.thread-dragging {
+  user-select: none;
+  -webkit-user-select: none;
+}
+body.thread-dragging iframe {
+  pointer-events: none;
+}
+/* The header is also the handle that moves the box. */
+.thread-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -12px -12px 0;
+  padding: 12px 12px 4px;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.thread.is-focused .thread-head {
+  margin: 0;
+  padding: 0 0 4px;
+  cursor: default;
+}
+body.thread-dragging .thread-head {
+  cursor: grabbing;
+}
+.thread-anchor {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.thread-focus {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.thread-focus:hover {
+  border-color: var(--accent);
+}
+.thread-close {
+  display: flex;
+  flex: 0 0 auto;
+  padding: 3px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--fg-faint);
+  cursor: pointer;
+}
+.thread-close:hover {
+  color: var(--fg);
+}
+.thread-log {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 4px 0 10px;
+  overflow-y: auto;
+}
+.thread textarea {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 56px;
+  padding: 8px;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+.thread textarea::placeholder {
+  color: var(--fg-faint);
+}
+.thread-foot {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  color: var(--fg-faint);
+  font-size: 11px;
+  line-height: 1.35;
+}
+.thread-link,
+.thread-retry {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.thread-link {
+  display: block;
+  margin-top: 6px;
+}
+.thread-preview {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.thread-link:hover,
+.thread-retry:hover {
+  color: var(--accent-hover);
 }
 .panel {
   width: var(--panel-w);
