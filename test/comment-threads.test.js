@@ -84,20 +84,20 @@ test("an ordinary reply to a mixed delivery leaves its comments unanswered", asy
   });
 });
 
-test("a reply that names no thread is filed only when the latest delivery was one thread", async () => {
+test("a reply that names no thread is an ordinary reply, even when one thread is the whole delivery", async () => {
   await withStore(async ({ store, key, chat }) => {
     await store.queuePrompts(key, { prompts: [comment("Why?")] });
     await store.takeFeedback(key);
-    await store.addAgentReply(key, "Because.");
-    assert.equal((await chat()).at(-1).comment_thread, THREAD);
+    await store.addAgentReply(key, "Status update.");
 
-    await store.addAgentReply(key, "Something unrelated.");
-    assert.equal("comment_thread" in (await chat()).at(-1), false, "the thread was already answered");
+    const [question, reply] = await chat();
+    assert.equal("comment_thread" in reply, false);
+    assert.equal(question.done_at, undefined);
 
-    await store.queuePrompts(key, { prompts: [comment("How?"), comment("When?", "thread-b")] });
-    await store.takeFeedback(key);
-    await store.addAgentReply(key, "Ambiguous.");
-    assert.equal("comment_thread" in (await chat()).at(-1), false);
+    await store.addAgentReply(key, "Because.", { thread: THREAD });
+    const [answered, , threaded] = await chat();
+    assert.ok(answered.done_at);
+    assert.equal(threaded.comment_thread, THREAD);
   });
 });
 

@@ -22,7 +22,6 @@ import {
   commentThreadEntries,
   markPreReceipt,
   normalizePromptId,
-  soleUnansweredThread,
   stampDelivered,
   stampDone,
   stampWorking,
@@ -736,9 +735,7 @@ export class SessionStore {
       // Done (docs/delivery-acks.md): the reply answers what the agent has seen. Stamped in the same
       // write as the reply, with the reply's own time, and never on an entry no poll has delivered.
       const closedSeq = normalizeRevision(session.closed_delivery_seq);
-      const replyThread =
-        normalizePromptId(thread) ||
-        soleUnansweredThread(session.chat, normalizeRevision(session.delivery_seq), closedSeq);
+      const replyThread = normalizePromptId(thread);
       stampDone(session.chat, at, closedSeq, replyThread);
       const entry = { role: "agent", text: String(text || ""), at };
       if (replyThread) entry.comment_thread = replyThread;

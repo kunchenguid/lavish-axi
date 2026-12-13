@@ -627,19 +627,6 @@ export function commentThreadEntries(chat, thread) {
   return chat.filter((entry) => entry && typeof entry === "object" && entry.comment_thread === id);
 }
 
-// The thread a reply belongs to when the agent did not name one: the latest delivery held comments
-// from a single thread and nothing else, and at least one is still unanswered. Anything less certain
-// is an ordinary reply, because filing an answer under the wrong element is worse than leaving it in
-// the panel.
-export function soleUnansweredThread(chat, seq, closedSeq = 0) {
-  const delivered = (Array.isArray(chat) ? chat : []).filter(
-    (entry) => isUserEntry(entry) && entry.delivered_seq === seq,
-  );
-  const thread = delivered[0]?.comment_thread || "";
-  if (!thread || delivered.some((entry) => entry.comment_thread !== thread)) return "";
-  return delivered.some((entry) => isOpenDelivery(entry, closedSeq)) ? thread : "";
-}
-
 // Whether the latest delivery still has something the agent has not answered.
 export function hasUnansweredDelivery(chat, seq, closedSeq = 0) {
   return (Array.isArray(chat) ? chat : []).some(
