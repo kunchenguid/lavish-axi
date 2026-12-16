@@ -85,7 +85,7 @@ git clone https://github.com/kunchenguid/lavish-axi.git
 cd lavish-axi
 pnpm install --frozen-lockfile
 pnpm run build
-pnpm link --global .
+npm link --ignore-scripts
 ```
 
 ## Development
