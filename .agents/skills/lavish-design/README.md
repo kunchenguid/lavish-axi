@@ -81,7 +81,7 @@ Lavish copy reads like a well-edited reading-room sign — _short, declarative, 
 **Emoji & ornamentation**
 
 - **No emoji.** Anywhere. Not in headers, not in buttons, not in error toasts.
-- **Unicode dingbats sparingly.** An em dash (—), a middle dot (·), a section sign (§) are welcome. ASCII box-drawing diagrams are _on-brand_ (see the README's How It Works diagram).
+- **Unicode dingbats sparingly.** An em dash (—), a middle dot (·), a section sign (§) are welcome. ASCII box-drawing diagrams are _on-brand_ (see the [How It Works diagram](../../../docs/reference.md#how-it-works) in the Lavish reference).
 - **No exclamation marks** except in code (`fn!()`).
 
 **Examples lifted directly from the product**
@@ -226,6 +226,6 @@ If you reach for an icon and can't justify it in one sentence, delete it.
 1. **Font substitution.** The repo uses system fonts (`ui-sans-serif`, `ui-monospace`). For the brand surface I've upgraded to **Geist Sans** + **Geist Mono** (both Google Fonts) and added **EB Garamond** as the literary serif. These are aesthetic _additions_ — if you prefer to stay system-only, swap the `--font-sans` and `--font-mono` variables in `colors_and_type.css` and remove the `@import`. If you have licensed faces you'd rather use (e.g. _Söhne_, _GT America_, _Berkeley Mono_), drop them into `fonts/` and update the same variables.
 2. **No icon font in the repo.** I'm substituting **Lucide** (CDN). If you want a different set (Phosphor, Heroicons, Tabler), say the word.
 3. **No Figma / no slides.** I built only what the codebase justifies. Hand me a Figma URL or a deck and I'll add `slides/` and a marketing kit.
-4. **The product surface I've recreated is the Editor chrome.** The CLI is intentionally not "designed" — it's TOON output and tables — so it lives only in `README.md`, not in `ui_kits/`.
+4. **The product surface I've recreated is the Editor chrome.** The CLI is intentionally not "designed" — it's TOON output and tables. See the [CLI Reference](../../../docs/reference.md#cli-reference) for commands; the CLI is not part of `ui_kits/`.
 
 **Your turn:** open the Design System tab to flip through every card, then open `ui_kits/editor/index.html` to play with the clickable chrome. **Tell me what feels off.** Specifically: the gold, the serif/sans pairing, the chat-bubble palette, and whether the agent-as-sage / user-as-amber metaphor lands. Those four decisions cascade into everything else.
