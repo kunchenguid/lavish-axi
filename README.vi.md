@@ -66,8 +66,8 @@ Hoạt động với Claude Code, Codex, OpenCode, GitHub Copilot CLI, Cursor v�
 
 ## Dữ liệu nào rời khỏi máy tính
 
-Trang và ghi chú ở lại trên máy tính của bạn, chỉ tác nhân của bạn đọc chúng.
-`lavish-axi share` là ngoại lệ duy nhất: lệnh chỉ đăng trang lên dịch vụ bên thứ ba [ht-ml.app](https://ht-ml.app) khi bạn yêu cầu. Trang được công khai trừ khi bạn thêm `--private`.
+Lavish lưu trang và ghi chú trên máy tính của bạn. Khi Lavish lắng nghe trên địa chỉ Tailscale hoặc một địa chỉ không phải loopback, các thiết bị kết nối được với máy chủ duyệt có thể mở trang duyệt mà không cần đăng nhập vào Lavish. Xem [cấu hình địa chỉ mạng](docs/reference.md#network-binding).
+`lavish-axi share` chỉ đăng trang lên dịch vụ bên thứ ba [ht-ml.app](https://ht-ml.app) khi bạn yêu cầu. Trang được công khai trừ khi bạn thêm `--private`.
 Bản phát hành npm gửi số liệu ẩn danh về lệnh đã chạy, không bao giờ gửi tệp hay câu lệnh bạn nhắn cho tác nhân. Đặt `LAVISH_AXI_TELEMETRY=0` để tắt tính năng này.
 
 ## Cách hoạt động

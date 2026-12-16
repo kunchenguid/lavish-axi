@@ -66,8 +66,8 @@ Funciona con Claude Code, Codex, OpenCode, GitHub Copilot CLI, Cursor y VS Code.
 
 ## Qué sale de tu equipo
 
-Tus páginas y notas se quedan en tu equipo; solo las lee tu propio agente.
-`lavish-axi share` es la única excepción: publica una página en [ht-ml.app](https://ht-ml.app), un servicio de terceros, solo si lo pides. La página es pública a menos que añadas `--private`.
+Lavish guarda tus páginas y notas en tu equipo. Cuando Lavish escucha en una dirección de Tailscale o en otra dirección que no sea de loopback, los dispositivos que puedan acceder al servidor de revisión pueden abrir las revisiones sin iniciar sesión en Lavish. Consulta la [configuración de red](docs/reference.md#network-binding).
+`lavish-axi share` publica una página en [ht-ml.app](https://ht-ml.app), un servicio de terceros, solo si lo pides. La página es pública a menos que añadas `--private`.
 La versión de npm envía recuentos anónimos de los comandos ejecutados, nunca tus archivos ni tus instrucciones. Desactívalos con `LAVISH_AXI_TELEMETRY=0`.
 
 ## Cómo funciona

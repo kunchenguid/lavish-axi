@@ -66,8 +66,8 @@ Claude Code, Codex, OpenCode, GitHub Copilot CLI, Cursor 및 VS Code에서 사�
 
 ## 컴퓨터 외부로 전송되는 정보
 
-페이지와 메모는 컴퓨터에 남으며, 본인의 에이전트만 읽습니다.
-유일한 예외는 `lavish-axi share`입니다. 요청할 때만 제3자 서비스인 [ht-ml.app](https://ht-ml.app)에 페이지를 게시하며, `--private`을 추가하지 않으면 공개됩니다.
+Lavish는 페이지와 메모를 컴퓨터에 저장합니다. Lavish가 Tailscale 주소나 루프백이 아닌 다른 주소에서 수신 대기 중이면 검토 서버에 접근할 수 있는 기기에서 Lavish 로그인 없이 검토 페이지를 열 수 있습니다. [네트워크 바인딩](docs/reference.md#network-binding)을 참고하세요.
+`lavish-axi share`는 요청할 때만 제3자 서비스인 [ht-ml.app](https://ht-ml.app)에 페이지를 게시하며, `--private`을 추가하지 않으면 공개됩니다.
 npm 배포본은 어떤 명령이 실행됐는지 익명 집계만 전송하며, 파일이나 프롬프트는 보내지 않습니다. `LAVISH_AXI_TELEMETRY=0`으로 끌 수 있습니다.
 
 ## 작동 방식

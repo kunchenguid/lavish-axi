@@ -66,8 +66,8 @@ npx skills add kunchenguid/lavish-axi --skill lavish
 
 ## 哪些資料會離開你的電腦
 
-頁面和註解留在你的電腦上，只有你自己的代理程式會讀取它們。
-`lavish-axi share` 是唯一的例外：只有在你要求時，它才會把頁面發布到第三方服務 [ht-ml.app](https://ht-ml.app)。除非加上 `--private`，否則頁面會公開。
+Lavish 將頁面和註解儲存在你的電腦上。當 Lavish 接聽 Tailscale 位址或其他非回送位址時，能連線至審閱伺服器的裝置不必登入 Lavish，就能開啟審閱頁面。請參閱[網路繫結](docs/reference.md#network-binding)。
+`lavish-axi share` 只有在你要求時，才會把頁面發布到第三方服務 [ht-ml.app](https://ht-ml.app)。除非加上 `--private`，否則頁面會公開。
 npm 發行版會傳送已執行指令的匿名計數，但不會傳送你的檔案或提示詞。設定 `LAVISH_AXI_TELEMETRY=0` 即可停用。
 
 ## 運作方式

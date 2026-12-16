@@ -66,8 +66,8 @@ Compatible avec Claude Code, Codex, OpenCode, GitHub Copilot CLI, Cursor et VS C
 
 ## Ce qui quitte votre ordinateur
 
-Vos pages et vos notes restent sur votre ordinateur. Seul votre agent les lit.
-`lavish-axi share` est la seule exception : la commande publie une page sur un service tiers, [ht-ml.app](https://ht-ml.app), uniquement sur demande. La page est publique sauf si vous ajoutez `--private`.
+Lavish conserve vos pages et vos notes sur votre ordinateur. Si Lavish écoute sur une adresse Tailscale ou une autre adresse hors boucle locale, les appareils qui peuvent joindre le serveur de révision peuvent ouvrir les revues sans se connecter à Lavish. Voir la [configuration réseau](docs/reference.md#network-binding).
+`lavish-axi share` publie une page sur un service tiers, [ht-ml.app](https://ht-ml.app), uniquement sur demande. La page est publique sauf si vous ajoutez `--private`.
 La version npm envoie des compteurs anonymes sur les commandes lancées, jamais vos fichiers ni vos requêtes. `LAVISH_AXI_TELEMETRY=0` désactive cet envoi.
 
 ## Comment ça marche
