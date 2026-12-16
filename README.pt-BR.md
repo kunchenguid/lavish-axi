@@ -66,7 +66,7 @@ Funciona com Claude Code, Codex, OpenCode, GitHub Copilot CLI, Cursor e VS Code.
 
 ## O que sai do seu computador
 
-O Lavish armazena suas páginas e notas no seu computador. Quando ele escuta em um endereço do Tailscale ou em outro endereço que não seja de loopback, dispositivos que alcançam o servidor de revisão podem abrir as revisões sem fazer login no Lavish. Veja a [configuração de rede](docs/reference.md#network-binding).
+O Lavish armazena suas páginas e notas no seu computador. O Lavish pode escutar automaticamente em um endereço do Tailscale. Quando ele escuta em um endereço do Tailscale ou em outro endereço que não seja de loopback, dispositivos que alcançam o servidor de revisão podem abrir as revisões sem fazer login no Lavish. Veja a [configuração de rede](docs/reference.md#network-binding).
 `lavish-axi share` publica uma página no serviço de terceiros [ht-ml.app](https://ht-ml.app) só quando você pedir. A página é pública, a menos que você adicione `--private`.
 A versão do npm envia contagens anônimas dos comandos executados, nunca seus arquivos ou prompts. Desative o envio com `LAVISH_AXI_TELEMETRY=0`.
 

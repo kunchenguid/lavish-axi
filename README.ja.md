@@ -66,7 +66,7 @@ Claude Code、Codex、OpenCode、GitHub Copilot CLI、Cursor、VS Code に対応
 
 ## コンピューターの外に送られるもの
 
-Lavish はページとメモをコンピューター上に保存します。Lavish が Tailscale やループバック以外のアドレスで待ち受けている場合、レビューサーバーに到達できる端末は Lavish にログインせずにレビューを開けます。[ネットワークのバインド設定](docs/reference.md#network-binding)を参照してください。
+Lavish はページとメモをコンピューター上に保存します。Lavish は Tailscale のアドレスで自動的に待ち受けることがあります。Lavish が Tailscale やループバック以外のアドレスで待ち受けている場合、レビューサーバーに到達できる端末は Lavish にログインせずにレビューを開けます。[ネットワークのバインド設定](docs/reference.md#network-binding)を参照してください。
 `lavish-axi share` は、指示した場合に限り、外部サービスの [ht-ml.app](https://ht-ml.app) にページを公開します。`--private` を指定しない場合は誰でも閲覧できます。
 npm 版は実行したコマンドの匿名集計を送信しますが、ファイルやプロンプトは送信しません。`LAVISH_AXI_TELEMETRY=0` で無効にできます。
 

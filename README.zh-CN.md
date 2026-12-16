@@ -66,7 +66,7 @@ npx skills add kunchenguid/lavish-axi --skill lavish
 
 ## 哪些数据会离开你的电脑
 
-Lavish 将页面和批注保存在你的电脑上。当 Lavish 监听 Tailscale 地址或其他非环回地址时，能够连接到审阅服务器的设备无需登录 Lavish 即可打开审阅页面。参见[网络绑定](docs/reference.md#network-binding)。
+Lavish 将页面和批注保存在你的电脑上。Lavish 可以自动监听 Tailscale 地址。当 Lavish 监听 Tailscale 地址或其他非环回地址时，能够连接到审阅服务器的设备无需登录 Lavish 即可打开审阅页面。参见[网络绑定](docs/reference.md#network-binding)。
 `lavish-axi share` 只有在你明确要求时，才会将页面发布到第三方服务 [ht-ml.app](https://ht-ml.app)。除非加上 `--private`，否则页面会公开。
 npm 发布版会发送所运行命令的匿名计数，但不会发送文件或提示词。设为 `LAVISH_AXI_TELEMETRY=0` 即可关闭。
 

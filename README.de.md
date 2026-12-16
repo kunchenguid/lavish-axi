@@ -66,7 +66,7 @@ Funktioniert mit Claude Code, Codex, OpenCode, GitHub Copilot CLI, Cursor und VS
 
 ## Was deinen Computer verlässt
 
-Lavish speichert deine Seiten und Anmerkungen auf deinem Computer. Wenn Lavish auf einer Tailscale-Adresse oder einer anderen Adresse außerhalb der Loopback-Schnittstelle lauscht, können Geräte, die den Review-Server erreichen, Reviews ohne Lavish-Anmeldung öffnen. Siehe [Netzwerkbindung](docs/reference.md#network-binding).
+Lavish speichert deine Seiten und Anmerkungen auf deinem Computer. Lavish kann automatisch auf einer Tailscale-Adresse lauschen. Wenn Lavish auf einer Tailscale-Adresse oder einer anderen Adresse außerhalb der Loopback-Schnittstelle lauscht, können Geräte, die den Review-Server erreichen, Reviews ohne Lavish-Anmeldung öffnen. Siehe [Netzwerkbindung](docs/reference.md#network-binding).
 `lavish-axi share` veröffentlicht auf Wunsch eine Seite beim Drittanbieter [ht-ml.app](https://ht-ml.app). Sie ist öffentlich, sofern du nicht `--private` angibst.
 Die npm-Version sendet anonyme Zählwerte zu den ausgeführten Befehlen, aber nie deine Dateien oder Prompts. Mit `LAVISH_AXI_TELEMETRY=0` schaltest du das ab.
 

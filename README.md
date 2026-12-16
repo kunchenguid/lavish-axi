@@ -66,7 +66,7 @@ Works with Claude Code, Codex, OpenCode, GitHub Copilot CLI, Cursor and VS Code.
 
 ## What leaves your computer
 
-Lavish stores your pages and notes on your computer. When Lavish listens on Tailscale or another non-loopback address, devices that can reach the review server can open reviews without a Lavish login. See [Network binding](docs/reference.md#network-binding).
+Lavish stores your pages and notes on your computer. Lavish can listen on Tailscale automatically. When Lavish listens on Tailscale or another non-loopback address, devices that can reach the review server can open reviews without a Lavish login. See [Network binding](docs/reference.md#network-binding).
 `lavish-axi share` publishes a page to [ht-ml.app](https://ht-ml.app), a third party, only when you ask, and publicly unless you add `--private`.
 The npm release sends anonymous counts of which command ran, never your files or prompts; `LAVISH_AXI_TELEMETRY=0` turns that off.
 
