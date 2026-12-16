@@ -105,14 +105,17 @@ function assertObservablePollWakePath(text) {
   assert.doesNotMatch(text, /foreground command may run.*run the poll as a background task/i);
 }
 
-test("home help names LAVISH_AXI_ALLOWED_HOSTS for the 403 forbidden host case", () => {
+test("home help points readers with a forbidden host to the relocated Allowed hosts reference", () => {
   const output = createHomeOutput({ bin: "lavish-axi", sessions: [] });
   const hostHelp = output.help.find((item) => item.includes("LAVISH_AXI_ALLOWED_HOSTS"));
 
   assert.ok(hostHelp, "home help names the allowlist variable");
   assert.match(hostHelp, /403 `forbidden host`/);
   assert.match(hostHelp, /reverse-proxy/);
-  assert.match(hostHelp, /README's Allowed hosts section/);
+  assert.equal(
+    hostHelp.match(/https:\/\/[^\s)]+/)?.[0],
+    "https://github.com/kunchenguid/lavish-axi/blob/main/docs/reference.md#allowed-hosts",
+  );
   assert.doesNotMatch(hostHelp, /whitespace-separated/);
   assert.match(hostHelp, /`lavish-axi stop`/);
 });

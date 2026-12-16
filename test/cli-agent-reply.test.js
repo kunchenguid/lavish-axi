@@ -99,7 +99,7 @@ test("open and poll next_step keep --agent-reply concise-first and structure-whe
   assert.match(poll.next_step, /lavish-axi poll --help|README/);
 });
 
-test("poll help documents --agent-reply-file for longer Markdown and points at README's subset", () => {
+test("poll help documents --agent-reply-file for longer Markdown and links to the relocated Conversation Markdown reference", () => {
   const help = getCommandHelp("poll");
 
   assert.match(help, /--agent-reply "\.\.\."/);
@@ -111,7 +111,10 @@ test("poll help documents --agent-reply-file for longer Markdown and points at R
   assert.match(help, /`1\. `/);
   assert.match(help, /`## `/);
   assert.match(help, /`-` reads stdin|`--agent-reply-file -`/);
-  assert.match(help, /README/);
+  assert.equal(
+    help.match(/https:\/\/[^\s)]+/)?.[0],
+    "https://github.com/kunchenguid/lavish-axi/blob/main/docs/reference.md#how-it-works",
+  );
   assert.match(help, /Feedback controls/);
   assert.doesNotMatch(help, /prefer multiline/i);
   assert.match(help, /lavish-axi poll report\.html --agent-reply "Renamed the payment step\."/);

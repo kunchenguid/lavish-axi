@@ -1,6 +1,6 @@
 # Delivery acks: seen, working, done per request
 
-Design note for per-request delivery state in the Conversation panel. [README.md](../README.md) owns
+Design note for per-request delivery state in the Conversation panel. [reference.md](reference.md) owns
 the user-facing wording once this ships; [invariants.md](invariants.md) owns the stamping rules.
 
 ## Problem
@@ -94,7 +94,7 @@ The rest of the bubble is left alone, so a thumbnail already replaced by "Image 
 
 None required for the automatic path. `lavish-axi poll`, `reply`, and the `/api/*` routes keep their
 shapes. Two guidance strings gain one sentence each: `reply --help` and the poll `--agent-reply` row
-in README say that a reply marks every request delivered to you as Done.
+in the reference say that a reply marks every request delivered to you as Done.
 
 ## Transcripts from before receipts
 
