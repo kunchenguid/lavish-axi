@@ -819,9 +819,14 @@ export class SessionStore {
 }
 
 // Browser text can arrive with a lone UTF-16 surrogate (half an emoji). JSON.stringify writes it as
-// an unpaired escape that Node accepts but strict JSON readers of state.json reject.
+// an unpaired escape that Node accepts but strict JSON readers of state.json reject. Object keys
+// (e.g. an annotation target) can carry one too.
 function wellFormedStrings(_key, value) {
-  return typeof value === "string" ? value.toWellFormed() : value;
+  if (typeof value === "string") return value.toWellFormed();
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k.toWellFormed(), v]));
+  }
+  return value;
 }
 
 export async function canonicalFile(file) {
