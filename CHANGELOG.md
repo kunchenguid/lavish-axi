@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.101](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.100...lavish-axi-v0.1.101) (2026-12-18)
+
+
+### Bug Fixes
+
+* **session:** keep lone surrogates out of persisted snapshot text ([#532](https://github.com/kunchenguid/lavish-axi/issues/532)) ([6a03f33](https://github.com/kunchenguid/lavish-axi/commit/6a03f33c0d4e932f601948aaf93a1ccb4180979d))
+
 ## [0.1.100](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.99...lavish-axi-v0.1.100) (2026-11-27)
 
 
