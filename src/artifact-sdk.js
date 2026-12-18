@@ -881,10 +881,6 @@ export function createArtifactSdk(
     }
   }
 
-  // `table` is opt-in because resolving a cell's row and column walks the whole table, while
-  // `snapshot()` calls this for every element in the document and reads only uid/tag/text.
-  // `selector` is opt-out because generating one can query the whole document to prove it is
-  // unique, and `snapshot()` reads only uid/tag/text for every element.
   // Cut by UTF-16 code units, but never leave half of a surrogate pair at the end: a lone
   // surrogate (half an emoji) makes the persisted session store invalid for strict JSON readers.
   function clipText(text, max) {
@@ -893,6 +889,10 @@ export function createArtifactSdk(
     return last >= 0xd800 && last <= 0xdbff ? clipped.slice(0, -1) : clipped;
   }
 
+  // `table` is opt-in because resolving a cell's row and column walks the whole table, while
+  // `snapshot()` calls this for every element in the document and reads only uid/tag/text.
+  // `selector` is opt-out because generating one can query the whole document to prove it is
+  // unique, and `snapshot()` reads only uid/tag/text for every element.
   function context(el, { table = false, withSelector = true } = {}) {
     const base = {
       uid: uid(el),
