@@ -814,8 +814,19 @@ export class SessionStore {
   }
 
   async writeState(state) {
-    await writeFile(this.file, `${JSON.stringify(state, null, 2)}\n`);
+    await writeFile(this.file, `${JSON.stringify(state, wellFormedStrings, 2)}\n`);
   }
+}
+
+// Browser text can arrive with a lone UTF-16 surrogate (half an emoji). JSON.stringify writes it as
+// an unpaired escape that Node accepts but strict JSON readers of state.json reject. Object keys
+// (e.g. an annotation target) can carry one too.
+function wellFormedStrings(_key, value) {
+  if (typeof value === "string") return value.toWellFormed();
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k.toWellFormed(), v]));
+  }
+  return value;
 }
 
 export async function canonicalFile(file) {

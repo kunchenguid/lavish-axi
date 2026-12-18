@@ -2846,3 +2846,36 @@ test("a transcript older than receipts is marked at load and never stamped", asy
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("state.json stays well-formed when queued text carries a lone surrogate", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-store-"));
+  try {
+    const stateFile = path.join(dir, "state.json");
+    const artifact = path.join(dir, "artifact.html");
+    await writeFile(artifact, "<h1>Hello</h1>");
+
+    const store = new SessionStore(stateFile);
+    const session = await store.upsertSession(artifact, "http://localhost:4387/session/test");
+    await store.queuePrompts(session.key, {
+      domSnapshot: 'uid=1 h1 "Risk: rain \ud83c"',
+      prompts: [
+        {
+          uid: "1",
+          prompt: "Cut \ud83c",
+          selector: "h1",
+          tag: "h1",
+          text: "rain \ud83c",
+          target: JSON.parse('{"type":"text-range","\\ud83c":"value"}'),
+        },
+      ],
+    });
+
+    const raw = await readFile(stateFile, "utf8");
+    assert.doesNotMatch(raw, /\\ud8[0-9a-f]{2}(?!\\udc)/i);
+    const stored = JSON.parse(raw).sessions[session.key];
+    assert.equal(stored.dom_snapshot, 'uid=1 h1 "Risk: rain \uFFFD"');
+    assert.match(raw, /"\uFFFD": "value"/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
