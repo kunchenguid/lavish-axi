@@ -261,46 +261,36 @@ export class SessionStore {
     const revision = normalizeRevision(session.artifact_revision);
     const at = new Date().toISOString();
     let warnings = normalizeStoredWarnings(session.layout_warnings);
-    let acceptedPrompts;
-    if (restoring) {
-      acceptedPrompts = normalizedPrompts;
-    } else {
-      const layoutPlans = [];
-      const conflicts = new Set();
+    const acceptedPrompts = restoring ? normalizedPrompts : [];
+    const conflicts = new Set();
+    const rejectedPromptIds = [];
+    if (!restoring) {
+      // Plan against the same revision for the whole batch. Each layout prompt
+      // represents one selection, whose text must match all its warning IDs.
+      const originalWarnings = warnings;
       for (const prompt of normalizedPrompts) {
-        const warningIds = layoutWarningPromptIds(prompt);
-        if (warningIds === null) {
-          layoutPlans.push({
-            prompt,
-            warningIds: null,
-            expectedRevision: null,
-            conflicts: [],
-            queueIds: [],
-            hadKnownWarning: false,
-          });
+        const plan = planLayoutWarningPrompt(originalWarnings, prompt, revision);
+        if (!plan) {
+          acceptedPrompts.push(prompt);
           continue;
         }
-        const plan = planLayoutWarningPrompt(warnings, prompt, revision);
-        for (const id of plan.conflicts) conflicts.add(id);
-        layoutPlans.push({ prompt, ...plan });
-      }
-      if (conflicts.size > 0) {
-        return {
-          conflict: true,
-          session,
-          warning_ids: [...conflicts],
-          warnings: serializeLayoutWarnings(warnings),
-        };
-      }
-      acceptedPrompts = [];
-      for (const plan of layoutPlans) {
-        if (plan.warningIds === null) {
-          acceptedPrompts.push(plan.prompt);
+        if (plan.conflicts.length) {
+          for (const id of plan.conflicts) conflicts.add(id);
+          if (prompt.prompt_id) rejectedPromptIds.push(prompt.prompt_id);
           continue;
         }
         const result = queueWarningRecords(warnings, plan.queueIds, { revision, at });
         warnings = result.warnings;
-        if (result.queued.length > 0 || !plan.hadKnownWarning) acceptedPrompts.push(plan.prompt);
+        if (result.queued.length > 0 || !plan.hadKnownWarning) acceptedPrompts.push(prompt);
+      }
+      if (conflicts.size && !acceptedPrompts.length) {
+        return {
+          conflict: true,
+          session,
+          warning_ids: [...conflicts],
+          rejected_prompt_ids: rejectedPromptIds,
+          warnings: serializeLayoutWarnings(warnings),
+        };
       }
     }
     session.layout_warnings = warnings;
@@ -328,17 +318,23 @@ export class SessionStore {
     if (!restoring || (existingPrompts.length === 0 && !session.dom_snapshot)) {
       session.dom_snapshot = restoredSnapshot;
     }
+    // Send & End must leave the reviewer a way to resolve the unsent selection.
+    const ending = shouldEndSession && !conflicts.size;
     session.status =
-      shouldEndSession || alreadyEnded
+      ending || alreadyEnded
         ? "ended"
         : session.prompts.length > 0 ||
             (restoring && Array.isArray(session.artifact_failures) && session.artifact_failures.length > 0)
           ? "feedback"
           : "open";
-    if (shouldEndSession) session.ended_by = "user";
+    if (ending) session.ended_by = "user";
     session.updated_at = new Date().toISOString();
     await this.writeState(state);
-    return { ...session, fresh_feedback: !restoring && acceptedPrompts.length > 0 };
+    return {
+      ...session,
+      fresh_feedback: !restoring && acceptedPrompts.length > 0,
+      ...(conflicts.size ? { rejected_warning_ids: [...conflicts], rejected_prompt_ids: rejectedPromptIds } : {}),
+    };
   }
 
   async issueReviewerHandoff(key) {
@@ -999,6 +995,7 @@ async function resolvePromptAttachments(refs, key, options = {}) {
 
 function planLayoutWarningPrompt(warnings, prompt, revision) {
   const warningIds = layoutWarningPromptIds(prompt);
+  if (warningIds === null) return null;
   const hasRevision = Object.hasOwn(prompt.target || {}, "artifact_revision");
   const expectedRevision = hasRevision ? parseRevisionValue(prompt.target.artifact_revision) : null;
   const conflicts = [];
@@ -1023,7 +1020,7 @@ function planLayoutWarningPrompt(warnings, prompt, revision) {
     else if (hasRevision) conflicts.push(id);
   }
 
-  return { warningIds, expectedRevision, conflicts, queueIds, hadKnownWarning };
+  return { conflicts, queueIds, hadKnownWarning };
 }
 
 // The active artifact load, in the shape state.json carries it. Snake-cased like every other

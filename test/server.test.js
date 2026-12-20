@@ -3342,7 +3342,7 @@ test("stale diagnostic passes are ignored after a newer artifact load", async ()
   }
 });
 
-test("stale layout prompts return a conflict without entering feedback", async () => {
+test("stale layout prompts alone return 409 and a mixed Send & End delivers only the valid feedback", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const artifact = path.join(dir, "artifact.html");
   await writeFile(artifact, "<!doctype html><html><body></body></html>");
@@ -3405,6 +3405,49 @@ test("stale layout prompts return a conflict without entering feedback", async (
         .status,
       "waiting",
     );
+
+    const poll = () =>
+      fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=100`).then((res) => res.json());
+    const postMixed = () =>
+      fetch(`${base}/api/${key}/prompts`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify({
+          endSession: true,
+          prompts: [
+            { ...prepared.prompt, tag: "layout-warnings", prompt_id: "stale" },
+            { prompt: "Keep the chart", tag: "message", prompt_id: "note" },
+          ],
+        }),
+      });
+    const mixed = await postMixed();
+    assert.equal(mixed.status, 200);
+    const queued = await mixed.json();
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.pending_prompts, 1);
+    assert.deepEqual(queued.rejected_warning_ids, [recorded.warnings[0].id]);
+    assert.deepEqual(queued.rejected_prompt_ids, ["stale"]);
+    assert.equal(queued.warnings[0].status, "resolved");
+    assert.deepEqual(
+      queued.chat.map((entry) => entry.prompt_id),
+      ["note"],
+    );
+    const feedback = await poll();
+    assert.equal(feedback.status, "feedback");
+    assert.deepEqual(
+      feedback.prompts.map((prompt) => prompt.prompt),
+      ["Keep the chart"],
+    );
+    assert.ok(!feedback.session_ended);
+    const retry = await postMixed();
+    assert.equal(retry.status, 409);
+    const retryConflict = await retry.json();
+    assert.deepEqual(retryConflict.rejected_prompt_ids, ["stale"]);
+    assert.deepEqual(
+      retryConflict.chat.map((entry) => entry.prompt_id),
+      ["note"],
+    );
+    assert.equal((await poll()).status, "waiting");
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });

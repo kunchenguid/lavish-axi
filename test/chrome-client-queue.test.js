@@ -3497,6 +3497,129 @@ test("a stale queued layout prompt remains available for user re-decision", asyn
   assert.equal(chrome.warningRows()[0].children[1].children[2].children[1].textContent, "Queued for send");
 });
 
+for (const action of ["send", "sendAndEnd"]) {
+  test(`${action} preserves only the stale selection when a newer selection shares its warning id`, async () => {
+    const selection = (id, revision) => ({
+      prompt_id: id,
+      tag: "layout-warnings",
+      prompt: "Fix this layout issue",
+      target: { type: "layout-warnings", artifact_revision: revision, warnings: [{ id: "w1" }] },
+    });
+    const stale = selection("old", 1);
+    const current = selection("current", 2);
+    const note = { tag: "message", prompt_id: "note", prompt: "Keep the chart" };
+    const posts = [];
+    const storage = new Map();
+    const fetchImpl = async (url, init) => {
+      if (!url.endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      posts.push(JSON.parse(init.body));
+      if (posts.length > 1) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ status: "conflict", rejected_prompt_ids: ["old"], warning_ids: ["w1"] }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          status: "queued",
+          rejected_prompt_ids: ["old"],
+          rejected_warning_ids: ["w1"],
+          warnings: [warningPayload({ status: "queued", selectable: false })],
+          chat: [note, current].map((p) => chatEntryForPrompt(p, "2026-10-01T00:00:00.000Z")),
+          chat_revision: 2,
+        }),
+      };
+    };
+    const chrome = await createChromeHarness({ storage, storedQueue: [stale, note, current], fetchImpl });
+    chrome.element(action).click();
+    chrome.sendSnapshot("");
+    await flushPromises();
+
+    assert.equal(Boolean(posts[0].endSession), action === "sendAndEnd");
+    assert.deepEqual(
+      chrome.queued().map((prompt) => prompt.prompt_id),
+      ["old"],
+    );
+    assert.match(chrome.element("queuedLog").innerHTML, /Stale/);
+    assert.match(chrome.element("sendHint").textContent, /other feedback was sent/i);
+    if (action === "sendAndEnd") assert.match(chrome.element("sendHint").textContent, /session remains open/i);
+    assert.equal(storage.has("lavish-axi:terminal:abc"), false);
+    assert.equal(chrome.element("chatInput").disabled, false);
+    assert.equal(chrome.element("sendAndEnd").disabled, false);
+
+    const reloaded = await createChromeHarness({ storage, fetchImpl });
+    assert.match(reloaded.element("queuedLog").innerHTML, /Stale/);
+    reloaded.element("send").click();
+    reloaded.sendSnapshot("");
+    await flushPromises();
+    assert.deepEqual(posts[1].prompts, [stale], "retry sends no accepted notes or browser-only flags");
+    assert.match(reloaded.element("queuedLog").innerHTML, /Stale/);
+    assert.match(reloaded.element("sendHint").textContent, /layout issue selection changed/i);
+
+    queueHeadingNote(chrome, "New feedback");
+    const [remove] = chrome.element("queuedLog").querySelectorAll(".queued-remove");
+    remove.click({ stopPropagation() {} });
+    assert.equal(chrome.element("sendHint").hidden, true);
+    assert.deepEqual(
+      chrome.queued().map((p) => p.prompt),
+      ["New feedback"],
+    );
+  });
+}
+
+test("a truncated partial Send & End reply can be retried without losing the stale selection", async () => {
+  const stale = {
+    prompt_id: "old",
+    tag: "layout-warnings",
+    prompt: "Fix the layout",
+    target: { type: "layout-warnings", artifact_revision: 1, warnings: [{ id: "w1" }] },
+  };
+  const note = { tag: "message", prompt_id: "note", prompt: "Keep the chart" };
+  const posts = [];
+  const chrome = await createChromeHarness({
+    storedQueue: [stale, note],
+    fetchImpl: async (url, init) => {
+      if (!url.endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      posts.push(JSON.parse(init.body));
+      if (posts.length === 1) return { ok: true, json: async () => JSON.parse("{") };
+      // Only the layout selection is still outstanding on the server.
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({
+          status: "conflict",
+          warning_ids: ["w1"],
+          rejected_prompt_ids: ["old"],
+          chat: [chatEntryForPrompt(note, "2026-10-01T00:00:00.000Z")],
+          chat_revision: 1,
+        }),
+      };
+    },
+  });
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((p) => p.prompt_id),
+    ["old", "note"],
+  );
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.match(chrome.element("sendHint").textContent, /retry the same batch/i);
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  assert.deepEqual(posts[1], posts[0]);
+  assert.deepEqual(
+    chrome.queued().map((p) => p.prompt_id),
+    ["old"],
+  );
+  assert.match(chrome.element("queuedLog").innerHTML, /Stale/);
+  assert.equal(chrome.element("chatInput").disabled, false);
+});
+
 test("dismissing a warning asks the server and never clears it locally on failure", async () => {
   const posts = [];
   const chrome = await createChromeHarness({
