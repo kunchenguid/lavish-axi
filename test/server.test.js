@@ -1440,6 +1440,100 @@ test("network reconciliation coalesces concurrent checks and briefly caches the 
   }
 });
 
+test("an inconclusive Tailscale check preserves the live identity until a real change", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-probe-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const running = { ipv4: "127.0.0.1", magicDnsName: "review.tailnet.ts.net" };
+  let detected = running;
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    idleTimeoutMs: null,
+  });
+  t.after(() => server.close());
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const reconcile = async () => {
+    t.mock.timers.tick(1001);
+    return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((response) => response.json());
+  };
+  detected = undefined;
+  assert.equal((await reconcile()).network_stale, undefined);
+  assert.equal((await reconcile()).network_stale, undefined);
+  detected = running;
+  assert.equal((await reconcile()).network_stale, undefined);
+  detected = { ...running, magicDnsName: "renamed.tailnet.ts.net" };
+  assert.equal((await reconcile()).network_stale, true);
+  detected = { ...running, ipv4: "100.64.12.34" };
+  assert.equal((await reconcile()).network_stale, true);
+  detected = null;
+  assert.equal((await reconcile()).network_stale, true);
+});
+
+test("an unknown startup probe adopts the first known Tailscale binding without replacing the server", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-startup-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ipv4 = availableConcreteIpv4() || "127.0.0.1";
+  const magicDnsName = "recovered.tailnet.ts.net";
+  let detected;
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    idleTimeoutMs: null,
+  });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.port}`;
+  const before = await fetch(base + "/health").then((response) => response.json());
+  assert.deepEqual(before.hosts, ["127.0.0.1"]);
+  detected = { ipv4, magicDnsName };
+  const health = await fetch(base + "/health?reconcile_network=1").then((response) => response.json());
+  assert.equal(health.network_stale, undefined);
+  assert.equal(health.process_id, before.process_id);
+  assert.ok(health.hosts.includes(ipv4));
+  assert.ok(health.requested_hosts.includes(ipv4));
+  assert.equal((await rawRequest(server.port, "/health", { host: magicDnsName })).status, 200);
+  const file = path.join(dir, "review.html");
+  await writeFile(file, "<h1>Review</h1>");
+  const opened = await rawRequest(server.port, "/api/sessions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ file }),
+  });
+  assert.equal(new URL(JSON.parse(opened.body).url).hostname, magicDnsName);
+
+  // Recovery establishes the baseline. A later confirmed stop must still replace it.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 1001 });
+  detected = null;
+  const stopped = await fetch(base + "/health?reconcile_network=1").then((response) => response.json());
+  assert.equal(stopped.network_stale, true);
+});
+
+test("a late Tailscale bind failure stays pending and does not advertise an unreachable link", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-late-bind-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const network = { ipv4: "192.0.2.1", magicDnsName: "unreachable.tailnet.ts.net" };
+  let detected;
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    idleTimeoutMs: null,
+    bindRecoveryDelaysMs: [],
+  });
+  t.after(() => server.close());
+  detected = network;
+  const health = await fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((r) => r.json());
+  assert.equal(health.network_stale, undefined);
+  assert.ok(health.requested_hosts.includes(network.ipv4));
+  assert.deepEqual(health.hosts, ["127.0.0.1"]);
+  assert.match(health.network_warning, /Tailscale binding failed.*no phone access/);
+  assert.equal((await rawRequest(server.port, "/health", { host: network.magicDnsName })).status, 403);
+});
+
 test("reconciliation distinguishes incomplete Tailscale from down state", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-incomplete-"));
   /** @type {any} */

@@ -320,7 +320,7 @@ export async function serve({
   const envHost = env.LAVISH_AXI_HOST?.trim();
   const autoTailscale = !envHost;
   const detect = detectTailscaleFn === undefined ? detectTailscale : detectTailscaleFn;
-  const tailscale = !hosts?.length && autoTailscale && typeof detect === "function" ? await detect() : null;
+  let tailscale = !hosts?.length && autoTailscale && typeof detect === "function" ? await detect() : null;
   const requestedListenHosts = sanitizeListenHosts(
     hosts?.length
       ? [...hosts, ...extraListenHosts]
@@ -331,7 +331,6 @@ export async function serve({
     ...lookupOptions,
     keepUnresolved: true,
   });
-  const activeTailscaleNetwork = tailscaleNetworkKey(tailscale);
   const serverStateId = stateId(stateFile);
   const serverProcessId = crypto.randomUUID();
   let tailscalePhoneReady = false;
@@ -521,8 +520,12 @@ export async function serve({
     networkReconcilePromise = (async () => {
       try {
         const detectedTailscale = await detect();
-        const detectedNetwork = tailscaleNetworkKey(detectedTailscale);
-        const stale = detectedNetwork !== activeTailscaleNetwork;
+        if (detectedTailscale === undefined || shuttingDown) return false;
+        if (tailscale === undefined) {
+          await adoptInitialTailscaleNetwork(detectedTailscale);
+          return false;
+        }
+        const stale = tailscaleNetworkKey(detectedTailscale) !== tailscaleNetworkKey(tailscale);
         if (stale) {
           tailscaleDetectionWarning = typeof detectedTailscale?.warning === "string" ? detectedTailscale.warning : "";
         }
@@ -538,6 +541,25 @@ export async function serve({
     } finally {
       networkReconcilePromise = null;
     }
+  }
+
+  // A startup timeout left us with no identity to compare against. Complete
+  // the automatic bind in this process without evicting its live reviewers.
+  async function adoptInitialTailscaleNetwork(detected) {
+    tailscale = detected;
+    tailscaleDetectionWarning = detected?.warning || "";
+    const address = detected?.ipv4;
+    if (address && isIP(address) === 4 && !isWildcardHost(address) && !listenHosts.includes(address)) {
+      listenHosts.push(address);
+      try {
+        await listenOnce(address);
+      } catch (error) {
+        if (shuttingDown) return;
+        pendingBinds.set(address, error instanceof Error ? error : new Error(String(error)));
+        scheduleBindRecovery();
+      }
+    }
+    applyNetworkState();
   }
 
   function finishFeedbackDelivery(key, result) {

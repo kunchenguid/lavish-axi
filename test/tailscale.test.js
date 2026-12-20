@@ -56,24 +56,70 @@ test("parseTailscaleStatus returns the running node IPv4 and MagicDNS name", () 
   assert.deepEqual(result, { ipv4: "100.64.12.34", magicDnsName: "review-phone.tailnet.ts.net" });
 });
 
-test("Tailscale detection fails closed when the command is unavailable or not running", async () => {
-  const missing = await detectTailscale({
+test("a failed probe is inconclusive, but a stopped Tailscale is down", async () => {
+  const failed = await detectTailscale({
+    commands: ["tailscale"],
     resolveCommand: async (command) => command,
     // The injected command is intentionally only a test double; it need not expose
     // child-process methods from promisify(execFile).
     execFile: /** @type {any} */ (
       async () => {
-        throw new Error("not installed");
+        throw new Error("status failed");
       }
     ),
   });
-  assert.equal(missing, null);
+  assert.equal(failed, undefined);
 
   const stopped = await detectTailscale({
     resolveCommand: async (command) => command,
     execFile: /** @type {any} */ (async () => ({ stdout: JSON.stringify({ BackendState: "Stopped" }) })),
   });
   assert.equal(stopped, null);
+});
+
+test("a slow tailscale status cannot report a stopped network", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(path.join(process.cwd(), ".tailscale-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(path.join(dir, "tailscale"), "#!/bin/sh\nexec sleep 3\n", { mode: 0o700 });
+  const result = await detectTailscale({ commands: ["tailscale"], env: { PATH: dir }, timeoutMs: 150 });
+  assert.equal(result, undefined);
+});
+
+test("unusable status output leaves the last conclusive candidate intact", async () => {
+  const detect = (...outputs) =>
+    detectTailscale({
+      commands: outputs.map((_, i) => String(i)),
+      resolveCommand: async (command) => command,
+      execFile: /** @type {any} */ (async (command) => ({ stdout: outputs[Number(command)] })),
+    });
+  const truncated = '{"BackendState":"Run';
+  const stopped = JSON.stringify({ BackendState: "Stopped" });
+  const missingAddress = JSON.stringify({ BackendState: "Running", Self: {} });
+  const missingDns = JSON.stringify({ BackendState: "Running", Self: { TailscaleIPs: ["100.64.12.34"] } });
+  assert.equal(await detect(truncated, missingAddress), undefined);
+  assert.equal(await detect(stopped, truncated), null);
+  const incomplete = await detect(stopped, missingDns, truncated);
+  assert.ok(incomplete && "warning" in incomplete);
+  assert.match(incomplete.warning, /MagicDNS is unavailable/);
+});
+
+test("a good fallback still wins after an earlier executable fails", async () => {
+  const result = await detectTailscale({
+    commands: ["one", "two"],
+    resolveCommand: async (command) => command,
+    execFile: /** @type {any} */ (
+      async (command) => {
+        if (command === "one") throw new Error("unavailable");
+        return {
+          stdout: JSON.stringify({
+            BackendState: "Running",
+            Self: { TailscaleIPs: ["100.64.12.34"], DNSName: "review.tailnet.ts.net." },
+          }),
+        };
+      }
+    ),
+  });
+  assert.deepEqual(result, { ipv4: "100.64.12.34", magicDnsName: "review.tailnet.ts.net" });
 });
 
 test("Tailscale detection falls back to the macOS application bundle", async () => {
@@ -136,7 +182,7 @@ test("Tailscale detection shares one timeout budget across candidates", async ()
       }
     ),
   });
-  assert.equal(result, null);
+  assert.equal(result, undefined);
   assert.deepEqual(attempts, [
     { command: "one", timeout: 50 },
     { command: "two", timeout: 20 },
@@ -190,7 +236,7 @@ test("Tailscale detection skips execution when command resolution exhausts the p
       }
     ),
   });
-  assert.equal(result, null);
+  assert.equal(result, undefined);
   assert.deepEqual(resolved, ["one"]);
   assert.deepEqual(attempted, []);
 });
