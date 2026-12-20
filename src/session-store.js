@@ -1004,7 +1004,12 @@ function planLayoutWarningPrompt(warnings, prompt, revision) {
 
   for (const id of warningIds) {
     const warning = warnings.find((candidate) => candidate.id === id);
-    if (!warning) continue;
+    if (!warning) {
+      // The inbox can drop a resolved warning while its selection is still
+      // queued in a tab. Only legacy prompts lack a revision to validate.
+      if (hasRevision) conflicts.push(id);
+      continue;
+    }
     hadKnownWarning = true;
     const duplicate =
       warning.status === "queued" &&

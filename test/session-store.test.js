@@ -814,6 +814,54 @@ test("a stale selection cannot block a note or a new selection of the same warni
   assert.equal(saved.rejected_prompt_ids, undefined);
 });
 
+test("a stale layout selection stays rejected after its warning drops out of history", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-layout-history-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new SessionStore(path.join(dir, "state.json"));
+  const file = path.join(dir, "artifact.html");
+  await writeFile(file, "<p>Hello</p>");
+  const { key } = await store.upsertSession(file, "http://localhost:4387/session/test");
+  const record = async (selectors) => {
+    const load = await beginArtifactLoad(store, key);
+    return store.recordLayoutDiagnostics(
+      key,
+      diagnosticPayload(load, 1, {
+        complete: true,
+        target_presence_complete: true,
+        viewport_width: 1440,
+        findings: selectors.map((selector) => ({
+          selector,
+          kind: "clipped-text",
+          axis: "vertical",
+          overflowPx: 27,
+          severity: "error",
+        })),
+      }),
+    );
+  };
+  const first = await record(["#old", "#other"]);
+  const id = first.warnings[0].id;
+  const { prompt } = await store.prepareLayoutWarningFixes(key, [id]);
+  // With 199 new warnings, the 200-record history keeps only the newer closed record.
+  const next = await record(Array.from({ length: 199 }, (_, i) => "#heading-" + i));
+  assert.ok(!next.warnings.some((warning) => warning.id === id));
+  const result = await store.queuePrompts(key, {
+    endSession: true,
+    prompts: [
+      { ...prompt, tag: "layout-warnings", prompt_id: "old" },
+      { tag: "message", prompt_id: "note", prompt: "Keep the chart" },
+    ],
+  });
+  assert.deepEqual(result.rejected_prompt_ids, ["old"]);
+  assert.deepEqual(result.rejected_warning_ids, [id]);
+  assert.equal(result.status, "feedback");
+  const feedback = feedbackResult(await store.takeFeedback(key));
+  assert.deepEqual(
+    feedback.prompts.map((p) => p.prompt),
+    ["Keep the chart"],
+  );
+});
+
 test("one dismissed warning holds back its whole selection but not a separate annotation", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-grouped-layout-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
