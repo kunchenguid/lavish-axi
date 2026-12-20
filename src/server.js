@@ -72,7 +72,8 @@ import {
   sanitizeListenHosts,
   stateId,
 } from "./paths.js";
-import { detectTailscale } from "./tailscale.js";
+import { detectTailscale, TAILSCALE_COMMAND_FAILED } from "./tailscale.js";
+import { localInterfaceAddresses } from "./local-address.js";
 import { artifactTreeRoot, isArtifactPathError, isHtmlPath, resolveAllowedArtifactFile } from "./artifact-path.js";
 import { canonicalFile, SessionStore, sessionKey } from "./session-store.js";
 import { AsyncMutex } from "./async-mutex.js";
@@ -307,6 +308,7 @@ export async function serve({
   linkHost: linkHostName,
   allowedHosts,
   detectTailscale: detectTailscaleFn,
+  localAddresses = localInterfaceAddresses,
   lookupHost,
   extraListenHosts = [],
   bindRecoveryDelaysMs = BIND_RECOVERY_DELAYS_MS,
@@ -320,7 +322,8 @@ export async function serve({
   const envHost = env.LAVISH_AXI_HOST?.trim();
   const autoTailscale = !envHost;
   const detect = detectTailscaleFn === undefined ? detectTailscale : detectTailscaleFn;
-  const tailscale = !hosts?.length && autoTailscale && typeof detect === "function" ? await detect() : null;
+  let tailscale = !hosts?.length && autoTailscale && typeof detect === "function" ? await detect() : null;
+  if (tailscale === TAILSCALE_COMMAND_FAILED) tailscale = undefined;
   const requestedListenHosts = sanitizeListenHosts(
     hosts?.length
       ? [...hosts, ...extraListenHosts]
@@ -331,7 +334,6 @@ export async function serve({
     ...lookupOptions,
     keepUnresolved: true,
   });
-  const activeTailscaleNetwork = tailscaleNetworkKey(tailscale);
   const serverStateId = stateId(stateFile);
   const serverProcessId = crypto.randomUUID();
   let tailscalePhoneReady = false;
@@ -521,8 +523,13 @@ export async function serve({
     networkReconcilePromise = (async () => {
       try {
         const detectedTailscale = await detect();
-        const detectedNetwork = tailscaleNetworkKey(detectedTailscale);
-        const stale = detectedNetwork !== activeTailscaleNetwork;
+        if (detectedTailscale === undefined || shuttingDown) return false;
+        if (detectedTailscale === TAILSCALE_COMMAND_FAILED) return boundTailscaleAddressRemoved();
+        if (tailscale === undefined) {
+          await adoptInitialTailscaleNetwork(detectedTailscale);
+          return false;
+        }
+        const stale = tailscaleNetworkKey(detectedTailscale) !== tailscaleNetworkKey(tailscale);
         if (stale) {
           tailscaleDetectionWarning = typeof detectedTailscale?.warning === "string" ? detectedTailscale.warning : "";
         }
@@ -538,6 +545,35 @@ export async function serve({
     } finally {
       networkReconcilePromise = null;
     }
+  }
+
+  // A failed status command is a disconnect only when the automatic address this server bound has
+  // left the machine. An empty interface listing proves nothing.
+  function boundTailscaleAddressRemoved() {
+    if (!tailscalePhoneReady) return false;
+    const addresses = localAddresses();
+    return addresses.length > 0 && !addresses.includes(tailscale.ipv4);
+  }
+
+  // A startup timeout left us with no identity to compare against. Complete
+  // the automatic bind in this process without evicting its live reviewers.
+  async function adoptInitialTailscaleNetwork(detected) {
+    tailscale = detected;
+    tailscaleDetectionWarning = detected?.warning || "";
+    const address = detected?.ipv4;
+    if (address && isIP(address) === 4 && !isWildcardHost(address) && !listenHosts.includes(address)) {
+      listenHosts.push(address);
+      try {
+        await listenOnce(address);
+      } catch (error) {
+        if (shuttingDown) return;
+        pendingBinds.set(address, error instanceof Error ? error : new Error(String(error)));
+        // Logged once here, like a startup bind failure; the retries that follow stay quiet.
+        writeLog(`[lavish] WARNING: ${describeBindFailure(address, error)}`);
+        scheduleBindRecovery();
+      }
+    }
+    applyNetworkState();
   }
 
   function finishFeedbackDelivery(key, result) {
