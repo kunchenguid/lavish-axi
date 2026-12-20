@@ -568,6 +568,8 @@ export async function serve({
       } catch (error) {
         if (shuttingDown) return;
         pendingBinds.set(address, error instanceof Error ? error : new Error(String(error)));
+        // Logged once here, like a startup bind failure; the retries that follow stay quiet.
+        writeLog(`[lavish] WARNING: ${describeBindFailure(address, error)}`);
         scheduleBindRecovery();
       }
     }

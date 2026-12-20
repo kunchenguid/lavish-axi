@@ -1517,6 +1517,8 @@ test("a late Tailscale bind failure stays pending and does not advertise an unre
   t.after(() => rm(dir, { recursive: true, force: true }));
   const network = { ipv4: "192.0.2.1", magicDnsName: "unreachable.tailnet.ts.net" };
   let detected;
+  /** @type {string[]} */
+  const logged = [];
   const server = await serve({
     port: 0,
     stateFile: path.join(dir, "state.json"),
@@ -1524,15 +1526,34 @@ test("a late Tailscale bind failure stays pending and does not advertise an unre
     detectTailscale: async () => detected,
     idleTimeoutMs: null,
     bindRecoveryDelaysMs: [],
+    debug: false,
+    log: (line) => logged.push(line),
   });
   t.after(() => server.close());
   detected = network;
-  const health = await fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((r) => r.json());
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const reconcile = async () => {
+    t.mock.timers.tick(1001);
+    return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((r) => r.json());
+  };
+  const health = await reconcile();
   assert.equal(health.network_stale, undefined);
   assert.ok(health.requested_hosts.includes(network.ipv4));
   assert.deepEqual(health.hosts, ["127.0.0.1"]);
   assert.match(health.network_warning, /Tailscale binding failed.*no phone access/);
   assert.equal((await rawRequest(server.port, "/health", { host: network.magicDnsName })).status, 403);
+
+  // server.log must explain the missing phone access once, at the first failure, in the startup
+  // warning format, and stay quiet while the bind is retried.
+  const bindWarnings = () => logged.filter((line) => line.includes(network.ipv4));
+  assert.equal(bindWarnings().length, 1);
+  assert.equal(bindWarnings()[0], `[lavish] WARNING: ${health.network_warning}`);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const retried = await reconcile();
+    assert.deepEqual(retried.hosts, ["127.0.0.1"]);
+    assert.match(retried.network_warning, /Tailscale binding failed.*no phone access/);
+  }
+  assert.equal(bindWarnings().length, 1);
 });
 
 test("a failed Tailscale command restarts only when the bound address left this machine", async (t) => {
