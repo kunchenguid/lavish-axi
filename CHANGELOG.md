@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.102](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.101...lavish-axi-v0.1.102) (2026-12-20)
+
+
+### Bug Fixes
+
+* **review:** keep stale layout selections from blocking feedback ([#534](https://github.com/kunchenguid/lavish-axi/issues/534)) ([dcf79ba](https://github.com/kunchenguid/lavish-axi/commit/dcf79bab93aa990ddf388736ec92c775ce7ff2d7))
+* **server:** keep reviews open when Tailscale times out ([#535](https://github.com/kunchenguid/lavish-axi/issues/535)) ([fabe952](https://github.com/kunchenguid/lavish-axi/commit/fabe9521027f0425e7a22348910c33187bf88b91))
+
 ## [0.1.101](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.100...lavish-axi-v0.1.101) (2026-12-18)
 
 
