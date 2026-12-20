@@ -72,7 +72,8 @@ import {
   sanitizeListenHosts,
   stateId,
 } from "./paths.js";
-import { detectTailscale } from "./tailscale.js";
+import { detectTailscale, TAILSCALE_COMMAND_FAILED } from "./tailscale.js";
+import { localInterfaceAddresses } from "./local-address.js";
 import { artifactTreeRoot, isArtifactPathError, isHtmlPath, resolveAllowedArtifactFile } from "./artifact-path.js";
 import { canonicalFile, SessionStore, sessionKey } from "./session-store.js";
 import { AsyncMutex } from "./async-mutex.js";
@@ -307,6 +308,7 @@ export async function serve({
   linkHost: linkHostName,
   allowedHosts,
   detectTailscale: detectTailscaleFn,
+  localAddresses = localInterfaceAddresses,
   lookupHost,
   extraListenHosts = [],
   bindRecoveryDelaysMs = BIND_RECOVERY_DELAYS_MS,
@@ -321,6 +323,7 @@ export async function serve({
   const autoTailscale = !envHost;
   const detect = detectTailscaleFn === undefined ? detectTailscale : detectTailscaleFn;
   let tailscale = !hosts?.length && autoTailscale && typeof detect === "function" ? await detect() : null;
+  if (tailscale === TAILSCALE_COMMAND_FAILED) tailscale = undefined;
   const requestedListenHosts = sanitizeListenHosts(
     hosts?.length
       ? [...hosts, ...extraListenHosts]
@@ -521,6 +524,7 @@ export async function serve({
       try {
         const detectedTailscale = await detect();
         if (detectedTailscale === undefined || shuttingDown) return false;
+        if (detectedTailscale === TAILSCALE_COMMAND_FAILED) return boundTailscaleAddressRemoved();
         if (tailscale === undefined) {
           await adoptInitialTailscaleNetwork(detectedTailscale);
           return false;
@@ -541,6 +545,14 @@ export async function serve({
     } finally {
       networkReconcilePromise = null;
     }
+  }
+
+  // A failed status command is a disconnect only when the automatic address this server bound has
+  // left the machine. An empty interface listing proves nothing.
+  function boundTailscaleAddressRemoved() {
+    if (!tailscalePhoneReady) return false;
+    const addresses = localAddresses();
+    return addresses.length > 0 && !addresses.includes(tailscale.ipv4);
   }
 
   // A startup timeout left us with no identity to compare against. Complete

@@ -99,10 +99,16 @@ async function resolveTailscaleCommand(command, env) {
 }
 
 /**
+ * Returned when a status command exited unsuccessfully within the deadline and
+ * no candidate gave a conclusive answer. It is not proof of a disconnect.
+ */
+export const TAILSCALE_COMMAND_FAILED = Object.freeze({ commandFailed: true });
+
+/**
  * A missing executable or a stopped tailnet returns null. An inconclusive
  * probe returns undefined so a busy machine cannot masquerade as a disconnect.
  * @param {{ execFile?: typeof execFileAsync, timeoutMs?: number, commands?: string[], now?: () => number, env?: NodeJS.ProcessEnv, resolveCommand?: typeof resolveTailscaleCommand }} [options]
- * @returns {Promise<TailscaleNet | IncompleteTailscaleNet | null | undefined>}
+ * @returns {Promise<TailscaleNet | IncompleteTailscaleNet | typeof TAILSCALE_COMMAND_FAILED | null | undefined>}
  */
 export async function detectTailscale({
   execFile = execFileAsync,
@@ -114,6 +120,7 @@ export async function detectTailscale({
 } = {}) {
   const deadline = now() + timeoutMs;
   let attempted = false;
+  let exitedUnsuccessfully = false;
   let fallback;
   for (const command of commands) {
     if (deadline - now() <= 0) break;
@@ -133,10 +140,13 @@ export async function detectTailscale({
       // A usable candidate wins over an incomplete one, which wins over a
       // confirmed stop. A failed fallback cannot erase a conclusive result.
       if (status !== undefined) fallback ??= status;
-    } catch {
+    } catch (error) {
       attempted = true;
+      if (typeof error?.code === "number" && !error.killed) exitedUnsuccessfully = true;
     }
   }
   if (fallback !== undefined) return fallback;
-  return attempted || now() >= deadline ? undefined : null;
+  if (now() >= deadline) return undefined;
+  if (exitedUnsuccessfully) return TAILSCALE_COMMAND_FAILED;
+  return attempted ? undefined : null;
 }

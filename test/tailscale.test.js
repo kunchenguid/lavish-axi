@@ -3,7 +3,7 @@ import test from "node:test";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { detectTailscale, parseTailscaleStatus } from "../src/tailscale.js";
+import { detectTailscale, parseTailscaleStatus, TAILSCALE_COMMAND_FAILED } from "../src/tailscale.js";
 
 test("Tailscale detection skips unresolved candidates and probes executable files", async (t) => {
   const dir = await mkdtemp(path.join(process.cwd(), ".tailscale-test-"));
@@ -84,6 +84,23 @@ test("a slow tailscale status cannot report a stopped network", { skip: process.
   const result = await detectTailscale({ commands: ["tailscale"], env: { PATH: dir }, timeoutMs: 150 });
   assert.equal(result, undefined);
 });
+
+test(
+  "an unsuccessful exit is reported apart from a timeout or a stop",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const dir = await mkdtemp(path.join(process.cwd(), ".tailscale-test-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const script = (name, body) => writeFile(path.join(dir, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+    await script("failing", "echo 'failed to connect to local tailscaled' >&2\nexit 1");
+    await script("slow", "exec sleep 3");
+    await script("stopped", `echo '{"BackendState":"Stopped"}'`);
+    const detect = (commands, timeoutMs = 5000) => detectTailscale({ commands, env: { PATH: dir }, timeoutMs });
+    assert.equal(await detect(["failing"]), TAILSCALE_COMMAND_FAILED);
+    assert.equal(await detect(["failing", "slow"], 150), undefined);
+    assert.equal(await detect(["failing", "stopped"]), null);
+  },
+);
 
 test("unusable status output leaves the last conclusive candidate intact", async () => {
   const detect = (...outputs) =>
