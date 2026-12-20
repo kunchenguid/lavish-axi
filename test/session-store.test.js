@@ -763,6 +763,145 @@ test("a prepared layout prompt conflicts when its warning changes before sending
   }
 });
 
+test("a stale selection cannot block a note or a new selection of the same warning", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-mixed-layout-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new SessionStore(path.join(dir, "state.json"));
+  const file = path.join(dir, "artifact.html");
+  await writeFile(file, "<p>Hello</p>");
+  const { key } = await store.upsertSession(file, "http://localhost:4387/session/test");
+  const prepare = async (id) => {
+    const load = await beginArtifactLoad(store, key);
+    const recorded = await store.recordLayoutDiagnostics(
+      key,
+      diagnosticPayload(load, 1, {
+        complete: true,
+        viewport_width: 1440,
+        findings: [{ selector: "p", kind: "clipped-text", axis: "vertical", overflowPx: 27, severity: "error" }],
+      }),
+    );
+    const { prompt } = await store.prepareLayoutWarningFixes(key, [recorded.warnings[0].id]);
+    return { ...prompt, tag: "layout-warnings", prompt_id: id };
+  };
+  const stale = await prepare("stale");
+  const current = await prepare("current");
+  const warningId = stale.target.warnings[0].id;
+  assert.equal(current.target.warnings[0].id, warningId);
+  const note = { tag: "message", prompt_id: "note", prompt: "Change the title" };
+  const payload = { prompts: [stale, note, current], domSnapshot: "current snapshot" };
+  const result = await store.queuePrompts(key, payload);
+  assert.equal(result.fresh_feedback, true);
+  assert.deepEqual(result.rejected_warning_ids, [warningId]);
+  assert.deepEqual(result.rejected_prompt_ids, ["stale"]);
+  assert.deepEqual(
+    result.chat.map((entry) => entry.prompt_id),
+    ["note", "current"],
+  );
+  assert.equal(result.layout_warnings[0].queue_attempts, 1);
+  const feedback = feedbackResult(await store.takeFeedback(key));
+  assert.deepEqual(
+    feedback.prompts.map((prompt) => prompt.prompt),
+    [note.prompt, current.prompt],
+  );
+  assert.equal(feedback.dom_snapshot, "current snapshot");
+
+  // A retry after a lost reply must not wake another poll with the accepted items.
+  const retry = await store.queuePrompts(key, payload);
+  assert.equal(retry.conflict, true);
+  assert.equal((await store.takeFeedback(key)).status, "waiting");
+  const saved = await store.findByKey(key);
+  assert.equal(saved.chat.length, 2);
+  assert.equal(saved.rejected_prompt_ids, undefined);
+});
+
+test("a stale layout selection stays rejected after its warning drops out of history", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-layout-history-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new SessionStore(path.join(dir, "state.json"));
+  const file = path.join(dir, "artifact.html");
+  await writeFile(file, "<p>Hello</p>");
+  const { key } = await store.upsertSession(file, "http://localhost:4387/session/test");
+  const record = async (selectors) => {
+    const load = await beginArtifactLoad(store, key);
+    return store.recordLayoutDiagnostics(
+      key,
+      diagnosticPayload(load, 1, {
+        complete: true,
+        target_presence_complete: true,
+        viewport_width: 1440,
+        findings: selectors.map((selector) => ({
+          selector,
+          kind: "clipped-text",
+          axis: "vertical",
+          overflowPx: 27,
+          severity: "error",
+        })),
+      }),
+    );
+  };
+  const first = await record(["#old", "#other"]);
+  const id = first.warnings[0].id;
+  const { prompt } = await store.prepareLayoutWarningFixes(key, [id]);
+  // With 199 new warnings, the 200-record history keeps only the newer closed record.
+  const next = await record(Array.from({ length: 199 }, (_, i) => "#heading-" + i));
+  assert.ok(!next.warnings.some((warning) => warning.id === id));
+  const result = await store.queuePrompts(key, {
+    endSession: true,
+    prompts: [
+      { ...prompt, tag: "layout-warnings", prompt_id: "old" },
+      { tag: "message", prompt_id: "note", prompt: "Keep the chart" },
+    ],
+  });
+  assert.deepEqual(result.rejected_prompt_ids, ["old"]);
+  assert.deepEqual(result.rejected_warning_ids, [id]);
+  assert.equal(result.status, "feedback");
+  const feedback = feedbackResult(await store.takeFeedback(key));
+  assert.deepEqual(
+    feedback.prompts.map((p) => p.prompt),
+    ["Keep the chart"],
+  );
+});
+
+test("one dismissed warning holds back its whole selection but not a separate annotation", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-grouped-layout-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new SessionStore(path.join(dir, "state.json"));
+  const file = path.join(dir, "artifact.html");
+  await writeFile(file, "<p>Hello</p><button>Go</button>");
+  const { key } = await store.upsertSession(file, "http://localhost:4387/session/test");
+  const load = await beginArtifactLoad(store, key);
+  const { warnings } = await store.recordLayoutDiagnostics(
+    key,
+    diagnosticPayload(load, 1, {
+      complete: true,
+      viewport_width: 1440,
+      findings: [
+        { selector: "button", kind: "clipped-control", axis: "horizontal", overflowPx: 20, severity: "error" },
+        { selector: "p", kind: "clipped-text", axis: "vertical", overflowPx: 27, severity: "error" },
+      ],
+    }),
+  );
+  const ids = warnings.map((warning) => warning.id);
+  const { prompt } = await store.prepareLayoutWarningFixes(key, ids);
+  await store.dismissLayoutWarning(key, ids[0]);
+  const selection = { ...prompt, tag: "layout-warnings", prompt_id: "group" };
+  const note = { tag: "annotation", selector: "p", prompt_id: "note", prompt: "Use a larger font" };
+  const invalid = await store.queuePrompts(key, {
+    prompts: [selection, note, { prompt: "See image", attachments: [{}] }],
+  });
+  assert.equal(invalid.rejected[0].reason, "malformed");
+  assert.equal((await store.takeFeedback(key)).status, "waiting");
+
+  const result = await store.queuePrompts(key, { prompts: [selection, note] });
+  assert.deepEqual(result.rejected_warning_ids, [ids[0]]);
+  assert.deepEqual(result.rejected_prompt_ids, ["group"]);
+  assert.equal(result.layout_warnings.find((w) => w.id === ids[1]).status, "open");
+  assert.deepEqual(
+    result.chat.map((entry) => entry.prompt_id),
+    ["note"],
+  );
+});
+
 test("a stale diagnostic pass cannot mutate the current revision", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-store-"));
   try {

@@ -19,6 +19,7 @@ const retiredDraftStorageKey = "lavish-axi:retired-drafts:" + key;
 /** @type {any[]} */
 const retiredDraftNodes = [];
 const internalQueueKeyField = "_lavishQueueKey";
+const staleLayoutField = "_lavishStaleLayout";
 const promptIdentityField = "prompt_id";
 const PROMPT_IDENTITY_MAX = 128;
 const PROMPT_IDENTITY_RE = /^[A-Za-z0-9_-]+$/;
@@ -334,7 +335,7 @@ let copyHintTimer;
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let sendHintTimer;
 let sendHintPersistent = false;
-/** @type {{ kind: "preparation" | "submission" | "terminal", operation: object, preparationType?: string } | null} */
+/** @type {{ kind: "preparation" | "submission" | "layout" | "terminal", operation: object, preparationType?: string } | null} */
 let sendFailureOwner = null;
 let sendAcknowledgementWarningVisible = false;
 
@@ -446,7 +447,10 @@ function assignPromptIdentity(prompt, keepExisting) {
 function adoptQueuedPrompt(rawPrompt, keepIdentity) {
   const prompt = sanitizeQueuedPrompt(rawPrompt);
   if (!prompt) return null;
-  if (!keepIdentity) delete prompt[promptIdentityField];
+  if (!keepIdentity) {
+    delete prompt[promptIdentityField];
+    delete prompt[staleLayoutField];
+  }
   assignPromptIdentity(prompt, true);
   return prompt;
 }
@@ -611,7 +615,7 @@ function queuedBubbleHtml(prompt, index) {
     '<div class="bubble user queued" data-index="' +
     index +
     '"><small>' +
-    (sending ? "Sending\u2026" : "Queued") +
+    (sending ? "Sending\u2026" : prompt[staleLayoutField] ? "Stale" : "Queued") +
     ' <button class="queued-edit" type="button" aria-label="Edit queued prompt" data-index="' +
     index +
     '">' +
@@ -1708,6 +1712,8 @@ function afterQueuedPromptRemoved() {
   if (!queued.length) {
     clearSendAcknowledgementWarning();
     if (sendFailureOwner?.kind !== "preparation") clearPersistentSendFailure();
+  } else if (sendFailureOwner?.kind === "layout" && !queued.some((prompt) => prompt[staleLayoutField])) {
+    clearPersistentSendFailure();
   }
 }
 
@@ -1766,6 +1772,7 @@ function stripInternalPromptFields(prompt) {
   if (!prompt || typeof prompt !== "object") return prompt;
   const clean = { ...prompt };
   delete clean[internalQueueKeyField];
+  delete clean[staleLayoutField];
   return clean;
 }
 
@@ -2181,6 +2188,26 @@ async function submitQueued(submission) {
   }
 }
 
+function showSubmissionFailure(submission) {
+  showQueuedSendFailure(submission.terminal ? TERMINAL_SEND_FAILED_COPY : SEND_FAILED_COPY, {
+    kind: submission.terminal ? "terminal" : "submission",
+    operation: submission.terminal || submission,
+  });
+}
+
+// Two revisions can name the same warning. Only the server's rejected prompt
+// identities identify which selections still need the reviewer's attention.
+function markStaleLayoutPrompts(prompts, data) {
+  if (Array.isArray(data?.rejected_prompt_ids)) {
+    const rejected = new Set(data.rejected_prompt_ids);
+    for (const prompt of prompts) {
+      if (prompt.tag === "layout-warnings" && rejected.has(promptIdentity(prompt))) prompt[staleLayoutField] = true;
+    }
+    persistQueuedPrompts();
+  }
+  if (Array.isArray(data?.warnings)) setLayoutWarnings(data.warnings);
+}
+
 async function submitQueuedOnce(submission, preserveFailureState = false) {
   settleQueuedFromTranscript(displayedChat);
   const prompts = submission.prompts.filter(
@@ -2223,10 +2250,7 @@ async function submitQueuedOnce(submission, preserveFailureState = false) {
       });
     }
   } catch (error) {
-    showQueuedSendFailure(submission.terminal ? TERMINAL_SEND_FAILED_COPY : SEND_FAILED_COPY, {
-      kind: submission.terminal ? "terminal" : "submission",
-      operation: submission.terminal || submission,
-    });
+    showSubmissionFailure(submission);
     throw error;
   }
   if (!response.ok) {
@@ -2248,10 +2272,14 @@ async function submitQueuedOnce(submission, preserveFailureState = false) {
         markSessionEnded();
         return false;
       }
-      if (Array.isArray(data?.warnings)) setLayoutWarnings(data.warnings);
+      // A retry may now contain only one conflict after the server filtered out
+      // notes accepted on the first attempt, whose response never reached us.
+      rememberChatAckIds(data?.ack_ids);
+      if (Array.isArray(data?.chat)) syncChat(data.chat, data.chat_revision);
+      markStaleLayoutPrompts(prompts, data);
       showQueuedSendFailure(
-        "Could not send because the layout issue selection changed. Your feedback is still queued. Review the current issues, then click Send to Agent to retry.",
-        { kind: "submission", operation: submission },
+        "The layout issue selection changed. Remove the stale selection and queue any fixes you still want.",
+        { kind: "layout", operation: submission },
       );
       if (submission.terminal) releaseTerminalSubmission(submission.terminal);
       return;
@@ -2268,20 +2296,20 @@ async function submitQueuedOnce(submission, preserveFailureState = false) {
         });
         if (submission.terminal) releaseTerminalSubmission(submission.terminal);
       } else {
-        showQueuedSendFailure(submission.terminal ? TERMINAL_SEND_FAILED_COPY : SEND_FAILED_COPY, {
-          kind: submission.terminal ? "terminal" : "submission",
-          operation: submission.terminal || submission,
-        });
+        showSubmissionFailure(submission);
       }
     } else {
-      showQueuedSendFailure(submission.terminal ? TERMINAL_SEND_FAILED_COPY : SEND_FAILED_COPY, {
-        kind: submission.terminal ? "terminal" : "submission",
-        operation: submission.terminal || submission,
-      });
+      showSubmissionFailure(submission);
     }
     throw new Error("failed to submit queued prompts");
   }
   const accepted = typeof response.json === "function" ? await response.json().catch(() => null) : null;
+  // A 200 can be partial. Without the response body we cannot tell which
+  // selections were refused or whether Send & End actually closed the session.
+  if (!accepted && prompts.some((prompt) => prompt.tag === "layout-warnings")) {
+    showSubmissionFailure(submission);
+    return false;
+  }
   rememberChatAckIds(accepted?.ack_ids);
   const acceptedChat = Array.isArray(accepted?.chat) ? accepted.chat : null;
   if (acceptedChat) settleQueuedFromTranscript(acceptedChat);
@@ -2291,6 +2319,20 @@ async function submitQueuedOnce(submission, preserveFailureState = false) {
       ? acceptedChat
       : mergeAcceptedChat(acceptedChat, submission.chatAtRequest)
     : null;
+  if (accepted?.rejected_warning_ids?.length) {
+    // The transcript above settles the accepted notes. Keep every other note
+    // editable, even when the reviewer originally chose Send & End.
+    if (reconciledChat) syncChat(reconciledChat, acceptedRevision);
+    markStaleLayoutPrompts(prompts, accepted);
+    showQueuedSendFailure(
+      "Other feedback was sent. " +
+        (shouldEndSession ? "The session remains open. " : "") +
+        "Remove the stale layout selection and queue any fixes you still want.",
+      { kind: "layout", operation: submission },
+    );
+    if (submission.terminal) releaseTerminalSubmission(submission.terminal);
+    return;
+  }
   if (!acceptedChat || reconciledChat) {
     for (const prompt of prompts) {
       deliveredPrompts.add(prompt);
