@@ -35,8 +35,9 @@ export function revisionPalette() {
   ];
 }
 
-// Deterministic by registry order, so a revision keeps its colour for as long
-// as the agent keeps writing the registry in the same order.
+// Deterministic by position among the listed revisions. Once older rounds
+// leave the window, the remaining rounds shift position and can change colour,
+// but the listed rows never share a swatch.
 export function revisionPresentationForIndex(index) {
   const palette = revisionPalette();
   const position = Number.isInteger(index) && index >= 0 ? index % palette.length : 0;
