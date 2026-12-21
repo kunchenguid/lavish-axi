@@ -141,14 +141,16 @@ export function parseRevisionRegistry(doc) {
   const seen = new Set();
   let examined = 0;
   for (const raw of parsed) {
-    if (examined >= limits.rawEntries || revisions.length >= limits.entries) break;
+    if (examined >= limits.rawEntries) break;
     examined += 1;
     const entry = normalizeRevisionEntry(raw, revisions.length);
     if (!entry || seen.has(entry.id)) continue;
     seen.add(entry.id);
     revisions.push(entry);
   }
-  return revisions;
+  // Rounds are appended oldest first. Cap after validation and deduplication
+  // so the newest distinct rounds fill the available swatches in order.
+  return revisions.slice(-limits.entries).map((entry, index) => ({ ...entry, index }));
 }
 
 // Generated HTML repeats ids more often than anyone would like, and `#id`

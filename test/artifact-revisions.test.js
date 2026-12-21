@@ -181,11 +181,24 @@ test("rejected entries count against the scan budget, so a huge registry cannot 
   );
 });
 
-test("the registry yields at most the number of rows the legend can distinguish", () => {
-  const limits = revisionLimits();
-  const entries = Array.from({ length: limits.entries + 4 }, (_, index) => ({ id: `r${index}` }));
+test("the legend keeps the newest distinct rounds and their marks in registry order", () => {
+  const entries = Array.from({ length: revisionLimits().entries + 1 }, (_, index) => ({ id: `r${index + 1}` }));
+  const { revisions, marks } = readArtifactRevisions(
+    doc({
+      registry: registryJson([...entries, { id: "r1" }, { id: "bad id" }]),
+      marked: entries.map(({ id }) => marked(id)),
+    }),
+  );
 
-  assert.equal(parseRevisionRegistry(doc({ registry: registryJson(entries) })).length, limits.entries);
+  const newest = entries.slice(1);
+  assert.deepEqual(
+    revisions.map(({ id, index, mark_count }) => [id, index, mark_count]),
+    newest.map(({ id }, index) => [id, index, 1]),
+  );
+  assert.deepEqual(
+    marks.map((mark) => mark.revision_id),
+    newest.map(({ id }) => id),
+  );
 });
 
 test("marks stop at the cap so one artifact cannot flood the legend", () => {
