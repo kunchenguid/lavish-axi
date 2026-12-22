@@ -2334,6 +2334,107 @@ test("the session chrome page refuses to be framed", async () => {
   }
 });
 
+// #383: an operator behind a reverse proxy can name the public hostnames whose
+// chrome responses drop the framing headers so the proxy owns framing policy.
+// Direct listeners must keep refusing to be framed (the #389 review gap).
+test("LAVISH_AXI_ALLOW_FRAMING suppresses chrome framing headers only for listed proxied hosts", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  try {
+    const artifact = path.join(dir, "artifact.html");
+    await writeFile(artifact, "<!doctype html><html><body><h1>hi</h1></body></html>");
+    const server = await serve({
+      env: { LAVISH_AXI_ALLOW_FRAMING: "Proxy.Example" },
+      port: 0,
+      stateFile: path.join(dir, "state.json"),
+      version: "9.9.9-test",
+      host: "127.0.0.1",
+      linkHost: "127.0.0.1",
+      allowedHosts: ["proxy.example", "other.example"],
+    });
+    try {
+      const { key } = await fetch(`http://127.0.0.1:${server.port}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: artifact }),
+      }).then((res) => res.json());
+      const chrome = (host, headers = {}) => rawRequest(server.port, `/session/${key}`, { host, headers });
+      const assertFramable = (res, label) => {
+        assert.equal(res.status, 200, label);
+        assert.equal(res.headers["x-frame-options"], undefined, label);
+        assert.equal(res.headers["content-security-policy"], undefined, label);
+      };
+      const assertDenied = (res, label) => {
+        assert.equal(res.status, 200, label);
+        assert.equal(res.headers["x-frame-options"], "DENY", label);
+        assert.match(String(res.headers["content-security-policy"]), /frame-ancestors 'none'/, label);
+      };
+
+      const loopback = `127.0.0.1:${server.port}`;
+      assertFramable(
+        await chrome(loopback, { "x-forwarded-host": "proxy.example" }),
+        "proxy sends upstream Host and the listed public X-Forwarded-Host",
+      );
+      assertFramable(
+        await chrome(loopback, { "x-forwarded-host": "evil.example, proxy.example:443" }),
+        "outermost X-Forwarded-Host decides, as in the Host allowlist",
+      );
+      assertFramable(await chrome(`proxy.example:${server.port}`), "proxy preserves the listed Host");
+      assertDenied(await chrome(loopback), "direct loopback request");
+      assertDenied(
+        await chrome(`proxy.example:${server.port}`, { "x-forwarded-host": "other.example" }),
+        "an unlisted outermost X-Forwarded-Host keeps DENY even when Host is listed",
+      );
+      assertDenied(
+        await chrome(loopback, { "x-forwarded-host": "proxy.example, other.example" }),
+        "an unlisted outermost X-Forwarded-Host keeps DENY",
+      );
+    } finally {
+      await server.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAVISH_AXI_ALLOW_FRAMING without a hostname keeps the chrome refusing to be framed", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  try {
+    const artifact = path.join(dir, "artifact.html");
+    await writeFile(artifact, "<!doctype html><html><body><h1>hi</h1></body></html>");
+    for (const value of ["", "   ", "*"]) {
+      const server = await serve({
+        env: { LAVISH_AXI_ALLOW_FRAMING: value },
+        port: 0,
+        stateFile: path.join(dir, "state.json"),
+        version: "9.9.9-test",
+        host: "127.0.0.1",
+        linkHost: "127.0.0.1",
+        allowedHosts: ["proxy.example"],
+      });
+      try {
+        const { key } = await fetch(`http://127.0.0.1:${server.port}/api/sessions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ file: artifact }),
+        }).then((res) => res.json());
+        for (const headers of [{}, { "x-forwarded-host": "proxy.example" }]) {
+          const res = await rawRequest(server.port, `/session/${key}`, {
+            host: `127.0.0.1:${server.port}`,
+            headers,
+          });
+          assert.equal(res.status, 200);
+          assert.equal(res.headers["x-frame-options"], "DENY", JSON.stringify({ value, headers }));
+          assert.match(String(res.headers["content-security-policy"]), /frame-ancestors 'none'/);
+        }
+      } finally {
+        await server.close();
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("loopback server honors the configured link host but still rejects others", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const server = await serve({

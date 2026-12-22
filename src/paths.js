@@ -155,6 +155,17 @@ export function extraAllowedHosts(env = process.env) {
   return (env.LAVISH_AXI_ALLOWED_HOSTS || "").split(/\s+/).filter(Boolean);
 }
 
+// Public hostnames whose session chrome may be framed, set via
+// LAVISH_AXI_ALLOW_FRAMING (whitespace-separated) for operators whose reverse
+// proxy owns framing policy. Lowercased; "*" and wildcard values never become
+// entries, so there is no global opt-out of the chrome's framing refusal.
+export function framingAllowedHosts(env = process.env) {
+  return (env.LAVISH_AXI_ALLOW_FRAMING || "")
+    .split(/\s+/)
+    .map((value) => value.toLowerCase())
+    .filter((value) => value && !value.includes("*") && !isWildcardHost(value));
+}
+
 // Brackets an IPv6 literal so it can be safely interpolated into a URL authority.
 // IPv4 addresses and hostnames pass through unchanged.
 export function hostForUrl(host) {
