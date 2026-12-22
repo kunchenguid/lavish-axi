@@ -1118,6 +1118,12 @@ body.lavish {
   min-width: 0;
   min-height: 0;
 }
+@media (width > 860px) and (pointer: coarse) {
+  .layout {
+    height: calc(var(--wide-touch-height, 100vh) - var(--bar-h));
+    height: calc(min(100dvh, var(--wide-touch-height, 100dvh)) - var(--bar-h));
+  }
+}
 /* A collapsed panel gives its whole column back to the artifact. Scoped to the exact complement of
    the phone breakpoint so the stored desktop preference can never hide the phone dock. */
 @media not all and (max-width: 860px) {

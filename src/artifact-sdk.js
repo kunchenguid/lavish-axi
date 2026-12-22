@@ -2332,6 +2332,14 @@ export function createArtifactSdk(
       .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert){padding:4px}
       .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert) .lavish-heading{display:none}
       .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert) textarea{height:44px}
+      .lavish-annotation-card.is-toolbar{grid-template-columns:minmax(0,1fr) 44px auto;grid-template-rows:minmax(0,auto) auto 44px;column-gap:4px;padding:6px}
+      .is-toolbar .lavish-heading{display:none}
+      .is-toolbar .lavish-attachments{grid-area:1/1/2/-1;min-width:0;margin:0}
+      .is-toolbar .lavish-hint-alert{grid-area:2/1/3/-1}
+      .is-toolbar textarea{grid-area:3/1;height:44px;padding:10px 6px}
+      .is-toolbar .lavish-attach-row,.is-toolbar .lavish-row{grid-row:3;margin:0}
+      .is-toolbar .lavish-attach{width:44px}
+      .is-toolbar .lavish-attach svg{width:18px;height:18px}
     `;
     shadow.appendChild(style);
     return shadow;
@@ -2413,7 +2421,7 @@ export function createArtifactSdk(
     card.innerHTML =
       '<div class="lavish-heading">' +
       heading +
-      '</div><textarea placeholder="' +
+      '</div><textarea aria-describedby="lavish-hint" placeholder="' +
       placeholder +
       '"></textarea><div class="lavish-attachments" data-attachments hidden></div>' +
       '<div class="lavish-attach-row"><button class="lavish-attach" type="button">' +
@@ -2422,7 +2430,7 @@ export function createArtifactSdk(
       '<input class="lavish-attach-input" type="file" accept="' +
       ATTACHMENT_IMAGE_TYPES.accept +
       '" multiple hidden></div>' +
-      '<div class="lavish-hint">Enter to queue &middot; ' +
+      '<div class="lavish-hint" id="lavish-hint">Enter to queue &middot; ' +
       sendNowHint +
       "+Enter to send &middot; paste or drop an image" +
       '</div><div class="lavish-row"><button class="lavish-cancel" type="button">Cancel</button><button class="lavish-send" type="button">Queue</button></div>';
@@ -2439,8 +2447,12 @@ export function createArtifactSdk(
         const compact = view.height <= 360 || view.width < 300;
         card.classList.toggle("is-touch", true);
         card.classList.toggle("is-compact", compact);
-        card.classList.toggle("is-narrow", view.width < 340);
-        const width = Math.max(1, Math.min(compact ? 440 : 320, view.width - 16));
+        const toolbar = view.height <= 200 && view.width >= 280;
+        card.classList.toggle("is-toolbar", toolbar);
+        card.classList.toggle("is-narrow", toolbar || view.width < 340);
+        const hint = toolbar ? "Comment…" : placeholder;
+        if (textarea && textarea.placeholder !== hint) textarea.placeholder = hint;
+        const width = Math.max(1, Math.min(toolbar ? 880 : compact ? 440 : 320, view.width - 16));
         card.style.width = width + "px";
         card.style.maxHeight = Math.max(1, view.height - 12) + "px";
         card.style.setProperty("--usable-height", view.height + "px");
@@ -2455,9 +2467,6 @@ export function createArtifactSdk(
       card.style.left = left + "px";
       card.style.top = top + "px";
     }
-    positionActiveCard = positionCard;
-    positionCard();
-
     const textarea = /** @type {HTMLTextAreaElement | null} */ (card.querySelector("textarea"));
     const cancelButton = /** @type {HTMLButtonElement | null} */ (card.querySelector(".lavish-cancel"));
     const sendButton = /** @type {HTMLButtonElement | null} */ (card.querySelector(".lavish-send"));
@@ -2466,6 +2475,8 @@ export function createArtifactSdk(
     const attachInput = /** @type {HTMLInputElement | null} */ (card.querySelector(".lavish-attach-input"));
     const attachNotice = /** @type {HTMLDivElement | null} */ (card.querySelector(".lavish-hint"));
     if (!textarea || !cancelButton || !sendButton || !attachmentsList || !attachButton || !attachInput) return;
+    positionActiveCard = positionCard;
+    positionCard();
 
     // The card has one notice line, shared by the neutral keyboard hint and by
     // attachment problems (the count cap, a stalled upload, a failed one). A rejected

@@ -54,11 +54,34 @@ test("the outer keyboard, dock and pan clip the annotation viewport in frame coo
   );
 });
 
+test("wide touch layout follows visible height but stays stable during pinch and keyboard pan", () => {
+  const props = new Map();
+  const visualViewport = { height: 547, offsetTop: 0, scale: 1 };
+  const context = {
+    artifactLoadToken: null,
+    window: { visualViewport, innerHeight: 669, matchMedia: () => ({ matches: true }) },
+    document: { documentElement: { style: { setProperty: (key, value) => props.set(key, value) } } },
+    isMobileSheet: () => false,
+  };
+  for (const [height, offsetTop, scale, expected] of [
+    [547, 0, 1, "547px"],
+    [274, 0, 2, "547px"],
+    [198, 30, 1, "547px"],
+    [198, 0, 1, "198px"],
+  ]) {
+    Object.assign(visualViewport, { height, offsetTop, scale });
+    run(chrome, "syncVisualViewport", context);
+    assert.equal(props.get("--wide-touch-height"), expected);
+  }
+});
+
 test("a wide touch frame follows the visible bottom instead of the original target", () => {
   const style = Object.create({ setProperty() {} });
   const card = { style, classList: { toggle() {} }, offsetHeight: 160, offsetWidth: 366 };
   const context = {
     card,
+    textarea: { placeholder: "Original" },
+    placeholder: "Original",
     rect: { left: 400, bottom: 520 },
     // An out-of-process frame can report a mouse even on a touch host.
     window: { innerWidth: 951, innerHeight: 585, matchMedia: () => ({ matches: false }) },
@@ -70,6 +93,34 @@ test("a wide touch frame follows the visible bottom instead of the original targ
   context.annotationViewport = { left: 0, top: 0, width: 951, height: 585 };
   run(sdk, "positionCard", context);
   assert.deepEqual({ ...card.style }, { left: "400px", top: "419px", width: "320px", maxHeight: "573px" });
+});
+
+test("a short touch frame fits a single comment row and restores the original editor on resize", () => {
+  const classes = new Map();
+  const card = {
+    style: Object.create({ setProperty() {} }),
+    classList: { toggle: (key, value) => classes.set(key, value) },
+    offsetHeight: 58,
+  };
+  const textarea = { placeholder: "Original" };
+  const annotationViewport = { left: 0, top: 0, width: 386, height: 117 };
+  const context = { card, textarea, placeholder: "Original", rect: { left: 0, bottom: 10 }, annotationViewport };
+  for (const [width, height] of [
+    [386, 117],
+    [871, 142],
+    [871, 182],
+  ]) {
+    Object.assign(annotationViewport, { width, height });
+    run(sdk, "positionCard", context);
+    assert.equal(classes.get("is-toolbar"), true);
+    assert.equal(textarea.placeholder, "Comment…");
+    assert.equal(card.style.width, width - 16 + "px");
+    assert.equal(card.style.top, height - 64 + "px");
+  }
+  annotationViewport.height = 585;
+  run(sdk, "positionCard", context);
+  assert.equal(classes.get("is-toolbar"), false);
+  assert.equal(textarea.placeholder, "Original");
 });
 
 test("a mouse desktop keeps its original anchor and margin even at short heights", () => {

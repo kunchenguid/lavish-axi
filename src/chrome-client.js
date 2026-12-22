@@ -1413,7 +1413,13 @@ function syncVisualViewport() {
 
   // A sandboxed iframe sees its layout viewport, not the keyboard or pinch pan.
   // Send CSS pixels relative to the frame, including on wide touch foldables.
-  if (!artifactLoadToken || !window.matchMedia?.("(pointer: coarse)").matches) return;
+  if (!window.matchMedia?.("(pointer: coarse)").matches) return;
+  // Fit the whole wide frame, not just the overlay. Keep the last unzoomed
+  // height while panning so the page doesn't reflow under the user's fingers.
+  if (!isMobileSheet() && viewport?.scale === 1 && top === 0) {
+    root.style.setProperty("--wide-touch-height", Math.round(height) + "px");
+  }
+  if (!artifactLoadToken) return;
   const rect = frame.getBoundingClientRect();
   const x = viewport?.offsetLeft ?? 0;
   const y = top || 0;
