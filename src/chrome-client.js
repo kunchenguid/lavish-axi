@@ -1410,6 +1410,27 @@ function syncVisualViewport() {
   if (!(height > 0)) return;
   root.style.setProperty("--vv-height", Math.round(height) + "px");
   root.style.setProperty("--vv-top", Math.round(Math.max(0, top || 0)) + "px");
+
+  // A sandboxed iframe sees its layout viewport, not the keyboard or pinch pan.
+  // Send CSS pixels relative to the frame, including on wide touch foldables.
+  if (!artifactLoadToken || !window.matchMedia?.("(pointer: coarse)").matches) return;
+  const rect = frame.getBoundingClientRect();
+  const x = viewport?.offsetLeft ?? 0;
+  const y = top || 0;
+  const left = Math.max(x, rect.left);
+  const visibleTop = Math.max(y, rect.top);
+  const right = Math.min(rect.right, x + (viewport?.width ?? window.innerWidth));
+  const dock = isMobileSheet() ? panel.getBoundingClientRect().top : rect.bottom;
+  const bottom = Math.min(rect.bottom, y + height, dock);
+  if (right <= left || bottom <= visibleTop) return;
+  postToFrame({
+    type: "lavish:annotationViewport",
+    artifact_load_token: artifactLoadToken,
+    left: left - rect.left,
+    top: visibleTop - rect.top,
+    width: right - left,
+    height: bottom - visibleTop,
+  });
 }
 
 function sheetDragOffset(event) {
@@ -1487,6 +1508,10 @@ if (window.visualViewport && typeof window.visualViewport.addEventListener === "
   window.visualViewport.addEventListener("scroll", syncVisualViewport);
 }
 window.addEventListener("resize", syncVisualViewport);
+window.addEventListener("orientationchange", syncVisualViewport);
+panel.addEventListener("transitionend", (event) => {
+  if (event.target === panel && event.propertyName === "transform") syncVisualViewport();
+});
 syncVisualViewport();
 
 // ---- Desktop conversation panel collapse ----
@@ -1537,6 +1562,7 @@ function applyPanelCollapsed() {
   if (collapsed && activeElement && panel.contains(activeElement)) sidebarToggle.focus();
   sidebarToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
   renderSidebarToggle();
+  syncVisualViewport();
 }
 
 // While collapsed the toggle stands in for the panel: it counts queued notes (the thing still to
@@ -4787,6 +4813,7 @@ document.addEventListener(
   true,
 );
 frame.addEventListener("load", () => {
+  syncVisualViewport();
   if (artifactSpokeToken !== artifactLoadToken) armArtifactAvailabilityProbe(artifactLoadToken);
   postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
   // Replay the pre-reload scroll position so hot reloads don't jump the artifact to the top.
