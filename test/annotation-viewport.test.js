@@ -55,19 +55,21 @@ test("the outer keyboard, dock and pan clip the annotation viewport in frame coo
 });
 
 test("a wide touch frame follows the visible bottom instead of the original target", () => {
-  const card = { style: {}, classList: { toggle() {} }, offsetHeight: 160, offsetWidth: 366 };
+  const style = Object.create({ setProperty() {} });
+  const card = { style, classList: { toggle() {} }, offsetHeight: 160, offsetWidth: 366 };
   const context = {
     card,
     rect: { left: 400, bottom: 520 },
-    window: { innerWidth: 951, innerHeight: 585, matchMedia: () => ({ matches: true }) },
+    // An out-of-process frame can report a mouse even on a touch host.
+    window: { innerWidth: 951, innerHeight: 585, matchMedia: () => ({ matches: false }) },
     annotationViewport: { left: 40, top: 24, width: 382, height: 174 },
   };
   run(sdk, "positionCard", context);
-  assert.deepEqual(card.style, { left: "48px", top: "32px", width: "366px", maxHeight: "162px" });
+  assert.deepEqual({ ...card.style }, { left: "48px", top: "32px", width: "366px", maxHeight: "162px" });
 
   context.annotationViewport = { left: 0, top: 0, width: 951, height: 585 };
   run(sdk, "positionCard", context);
-  assert.deepEqual(card.style, { left: "400px", top: "419px", width: "320px", maxHeight: "573px" });
+  assert.deepEqual({ ...card.style }, { left: "400px", top: "419px", width: "320px", maxHeight: "573px" });
 });
 
 test("a mouse desktop keeps its original anchor and margin even at short heights", () => {
@@ -75,6 +77,7 @@ test("a mouse desktop keeps its original anchor and margin even at short heights
   run(sdk, "positionCard", {
     card,
     rect: { left: 700, bottom: 220 },
+    annotationViewport: null,
     window: { innerWidth: 951, innerHeight: 350, matchMedia: () => ({ matches: false }) },
   });
   assert.deepEqual(card.style, { left: "619px", top: "88px" });

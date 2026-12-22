@@ -2320,13 +2320,15 @@ export function createArtifactSdk(
       .is-touch .lavish-heading{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}
       .lavish-annotation-card.is-compact{display:grid;grid-template-columns:1fr auto;grid-template-rows:auto auto minmax(0,auto) auto auto;padding:8px}
       .is-compact .lavish-heading{grid-column:1/-1;line-height:18px;font-size:13px;margin:0 0 5px}
-      .is-compact textarea{grid-area:2/1/3/-1;min-width:0;min-height:0;height:68px;padding:7px}
+      .is-compact textarea{grid-area:2/1/3/-1;min-width:0;min-height:0;height:clamp(44px,calc(var(--usable-height) - 112px),68px);padding:7px}
       .is-compact .lavish-attachments{grid-area:3/1/4/-1;margin:2px 0 0}
       .is-compact .lavish-hint:not(.lavish-hint-alert){display:none}
       .is-compact .lavish-hint-alert{grid-area:4/1/5/-1;margin:0;max-height:32px;overflow:auto}
       .is-compact .lavish-attach-row,.is-compact .lavish-row{display:flex;grid-row:5;margin-top:6px}
       .is-compact.is-narrow .lavish-attach span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
       .is-compact.is-narrow .lavish-attach{justify-content:center}
+      .is-compact.is-narrow .lavish-row{gap:4px}
+      .is-compact.is-narrow .lavish-row button{padding-inline:4px}
       .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert){padding:4px}
       .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert) .lavish-heading{display:none}
       .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert) textarea{height:44px}
@@ -2431,15 +2433,17 @@ export function createArtifactSdk(
     // its Queue/Cancel buttons off the bottom of the frame (W3). Move the original
     // node so the focused editor, selection and pending uploads survive a resize.
     function positionCard() {
-      if (window.matchMedia?.("(pointer: coarse)").matches) {
+      // Trust the touch host: a sandboxed subframe may report a mouse.
+      if (annotationViewport || window.matchMedia?.("(pointer: coarse)").matches) {
         const view = annotationViewport ?? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
-        const compact = view.height <= 360;
+        const compact = view.height <= 360 || view.width < 300;
         card.classList.toggle("is-touch", true);
         card.classList.toggle("is-compact", compact);
         card.classList.toggle("is-narrow", view.width < 340);
         const width = Math.max(1, Math.min(compact ? 440 : 320, view.width - 16));
         card.style.width = width + "px";
         card.style.maxHeight = Math.max(1, view.height - 12) + "px";
+        card.style.setProperty("--usable-height", view.height + "px");
         const bottom = view.top + view.height - card.offsetHeight - 6;
         const x = Math.min(Math.max(view.left + 8, rect.left), view.left + view.width - width - 8);
         card.style.left = (compact ? view.left + (view.width - width) / 2 : x) + "px";
