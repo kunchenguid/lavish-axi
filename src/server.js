@@ -61,6 +61,7 @@ import { injectLavishSdk } from "./html-transform.js";
 import {
   bindHost,
   extraAllowedHosts,
+  framingAllowedHosts,
   hostForUrl,
   IPV6_LOOPBACK_HOST,
   isWildcardHost,
@@ -701,6 +702,7 @@ export async function serve({
     allowedHosts: extraHosts,
   });
   const allowAnyHostname = allowsAllHosts(extraHosts);
+  const framingHostnames = new Set(framingAllowedHosts(env));
 
   function linkOrigin() {
     return publicUrl ?? `http://${hostForUrl(resolvedLinkHost)}:${publicPort}`;
@@ -1539,8 +1541,12 @@ export async function serve({
       // /artifact/* is framed by this page and /whiteboard-frame is framed by
       // that artifact document, whose sandbox gives it an opaque origin no
       // frame-ancestors expression can name.
-      res.setHeader("x-frame-options", "DENY");
-      res.setHeader("content-security-policy", "frame-ancestors 'none'");
+      // LAVISH_AXI_ALLOW_FRAMING lets a reverse proxy own framing policy, but
+      // only for the hostnames it names, so direct listeners keep refusing.
+      if (!framingAllowedForRequest(req, framingHostnames)) {
+        res.setHeader("x-frame-options", "DENY");
+        res.setHeader("content-security-policy", "frame-ancestors 'none'");
+      }
       res.type("html").send(
         createChromeHtml(session, {
           layoutGateEnabled: shouldEnableLayoutGate(req.query || {}),
@@ -2683,6 +2689,21 @@ export function isAllowedRequestHost({ host, forwardedHost }, allowedHostnames) 
   const forwarded = forwardedHost === undefined || forwardedHost === null ? "" : String(forwardedHost).trim();
   if (forwarded === "") return true;
   return isAllowedHostHeader(forwarded.split(",").pop(), allowedHostnames);
+}
+
+// Whether a chrome response may omit its framing refusal. The effective public
+// host is the outermost X-Forwarded-Host when one is present (the same value the
+// Host allowlist validates), else Host. Only a hostname the operator listed in
+// LAVISH_AXI_ALLOW_FRAMING qualifies, so a request straight to a listener keeps
+// DENY unless that listener's own name was listed.
+function framingAllowedForRequest(req, framingHostnames) {
+  if (!framingHostnames.size) return false;
+  const forwarded = String(req.headers["x-forwarded-host"] || "")
+    .split(",")
+    .pop()
+    .trim();
+  const authority = parseHostAuthority(forwarded || req.headers.host || "");
+  return authority !== null && framingHostnames.has(authority.hostname);
 }
 
 function hasPresentOriginOrReferer(req) {
