@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.103](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.102...lavish-axi-v0.1.103) (2026-12-22)
+
+
+### Features
+
+* **server:** add LAVISH_AXI_ALLOW_FRAMING for reverse-proxy framing ([#543](https://github.com/kunchenguid/lavish-axi/issues/543)) ([f50f55e](https://github.com/kunchenguid/lavish-axi/commit/f50f55e7e62ece1aa044c48d27dd626d8bea9d76)), closes [#383](https://github.com/kunchenguid/lavish-axi/issues/383)
+
+
+### Bug Fixes
+
+* keep the newest revision rounds in the Revisions legend ([#539](https://github.com/kunchenguid/lavish-axi/issues/539)) ([eee6367](https://github.com/kunchenguid/lavish-axi/commit/eee6367068ac283a1c9cfc9af7d822fba76097cd))
+
 ## [0.1.102](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.101...lavish-axi-v0.1.102) (2026-12-20)
 
 
