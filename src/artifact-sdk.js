@@ -2159,10 +2159,44 @@ export function createArtifactSdk(
   let activeCardContext = null;
   let annotationPointer = "";
   let annotationViewport = null;
+  let wideTouchScroll = null;
   let positionActiveCard = null;
   let reviewStateTimer = 0;
   let draftRestoreTimer = 0;
   const REVIEW_DRAFT_ANCHOR_SETTLE_MS = 1500;
+
+  function syncWideTouchFooter(frameHeight) {
+    if (frameHeight === undefined) {
+      wideTouchScroll = null;
+      return;
+    }
+    const scroller = document.scrollingElement;
+    if (!scroller || frameHeight !== window.innerHeight) return;
+    const bottom = Math.max(0, scroller.scrollHeight - frameHeight);
+    let top = scroller.scrollTop;
+    let atBottom = bottom > 0 && Math.abs(top - bottom) < 1;
+    const previous = wideTouchScroll;
+    if (previous && Math.abs(top - Math.min(previous.top, bottom)) < 1) {
+      // Reaching the bottom by a resize clamp keeps the prior intent. In a frame that fits
+      // the whole document, the clamp puts both a reader at the start and one at the end at zero.
+      const retainedBottom = Math.max(0, scroller.scrollHeight - Math.max(previous.frameHeight, frameHeight));
+      atBottom = previous.atBottom && Math.abs(top - retainedBottom) < 1;
+      if (atBottom && frameHeight < previous.frameHeight && top < bottom) {
+        window.scrollTo({ top: bottom, behavior: "instant" });
+        top = scroller.scrollTop;
+      }
+    }
+    wideTouchScroll = { frameHeight, top, atBottom };
+  }
+
+  window.addEventListener(
+    "scroll",
+    () => {
+      // Sample user scrolls at the current height. A resize clamp belongs to the viewport update.
+      if (wideTouchScroll) syncWideTouchFooter(wideTouchScroll.frameHeight);
+    },
+    { passive: true },
+  );
 
   // A card the user opened ends the pending late restore for good, not just for the instant the
   // settle timer happens to fire: closing that card reports `card: null`, which retires the stored
@@ -2652,15 +2686,7 @@ export function createArtifactSdk(
       const { left, top, width, height } = msg;
       if (![left, top, width, height].every(Number.isFinite) || width < 0 || height < 0) return;
       annotationViewport = { left, top, width, height };
-      const scroller = document.scrollingElement;
-      if (scroller && msg.previousFrameHeight > window.innerHeight) {
-        // A taller frame can clamp a reader at the bottom. When the frame shrinks again,
-        // follow the last paragraph only if the reader is still at the former bottom.
-        const previousBottom = scroller.scrollHeight - msg.previousFrameHeight;
-        if (previousBottom > 0 && Math.abs(scroller.scrollTop - previousBottom) < 1) {
-          window.scrollTo({ top: scroller.scrollHeight, behavior: "instant" });
-        }
-      }
+      syncWideTouchFooter(msg.wideTouchFrameHeight);
       positionActiveCard?.();
       return;
     }

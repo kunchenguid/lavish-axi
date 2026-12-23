@@ -1415,7 +1415,6 @@ function syncVisualViewport() {
   const visibleBottom = y + height;
   const normalZoom = (viewport?.scale ?? 1) === 1;
   const wideTouch = !isMobileSheet() && window.matchMedia?.("(any-pointer: coarse)").matches;
-  const previousFrameHeight = wideTouch && normalZoom ? frame.clientHeight : 0;
   root.style.setProperty("--wide-touch-height", normalZoom ? Math.ceil(Math.max(height, visibleBottom)) + "px" : "");
   const rect = frame.getBoundingClientRect();
   const x = viewport?.offsetLeft ?? 0;
@@ -1430,7 +1429,7 @@ function syncVisualViewport() {
     top: visibleTop - rect.top,
     width: Math.max(0, right - left),
     height: Math.max(0, bottom - visibleTop),
-    ...(previousFrameHeight > frame.clientHeight ? { previousFrameHeight } : {}),
+    ...(wideTouch ? { wideTouchFrameHeight: frame.clientHeight } : {}),
   });
 }
 

@@ -79,12 +79,20 @@ ${"<p>Another paragraph in the review.</p>".repeat(40)}
       dataTransfer.items.add(new File(["not an image"], "broken.png", {type: "image/png"}));
       field.parentElement.dispatchEvent(new DragEvent("drop", {bubbles: true, cancelable: true, dataTransfer}));
     }
+    if (action === "short" || action === "long") {
+      const short = action === "short";
+      for (const paragraph of document.querySelectorAll("p:not([id])")) paragraph.hidden = short;
+      last.style.marginTop = short ? "74px" : "";
+      last.style.marginBottom = short ? "12px" : "";
+    }
     if (action === "scrollUnanchored") document.documentElement.style.overflowAnchor = "none";
     if (action === "scroll" || action === "scrollUnanchored") {
       window.scrollTo(0, document.documentElement.scrollHeight);
     }
     if (action === "top") window.scrollTo(0, 0);
     if (action === "middle") window.scrollTo(0, 300);
+    if (action === "nearEnd") window.scrollBy(0, -75);
+    if (action === "shortMiddle") window.scrollTo(0, 48);
     setTimeout(() => {
       const field = root?.querySelector("textarea");
       const button = (label) => [...root.querySelectorAll("button")].find((el) => el.textContent === label);
@@ -377,6 +385,42 @@ test(
       for (const offsetTop of [150, 0]) {
         assert.equal(measure("read", { offsetTop }).scrollY, middle.scrollY, "other readers keep their place");
       }
+      const scrolledAway = measure("scroll");
+      assert.equal(measure("read", { offsetTop: 150 }).scrollY, scrolledAway.scrollY - 150);
+      assert.equal(measure("middle").scrollY, 300);
+      assert.equal(measure("read", { offsetTop: 0 }).scrollY, 300, "a deliberate scroll away cancels footer following");
+      const longBottom = measure("scroll").scrollY;
+      assert.equal(measure("nearEnd").scrollY, longBottom - 75);
+      assert.equal(measure("read", { offsetTop: 150 }).scrollY, longBottom - 150);
+      assert.equal(
+        measure("read", { offsetTop: 0 }).scrollY,
+        longBottom - 150,
+        "a clamp alone does not pin the footer",
+      );
+
+      measure("top", { ...wide, height: 629 });
+      measure("short");
+      assert.equal(measure("read", wide).scrollY, 0, "opening the keyboard leaves a reader at the top");
+      assert.equal(measure("shortMiddle").scrollY, 48);
+      assert.equal(measure("read", { offsetTop: 150 }).scrollY, 0, "the short document fits the enlarged frame");
+      assert.equal(measure("read", { offsetTop: 0 }).scrollY, 0, "clamping a middle position does not pin the footer");
+
+      const shortFooter = measure("scrollUnanchored");
+      assert.equal(shortFooter.frame.height, 142);
+      assert.equal(shortFooter.scrollY, 96);
+      assert.equal(shortFooter.frame.height - shortFooter.last.bottom, 12);
+      result = measure("read", { offsetTop: 150 });
+      assert.equal(result.frame.height, 292);
+      assert.equal(result.scrollY, 0);
+      assert.ok(result.frame.top + result.last.bottom <= 348, "the short footer fits above the shifted keyboard");
+      result = measure("read", { offsetTop: 0 });
+      assert.equal(result.frame.height, 142);
+      assert.equal(
+        result.frame.height - result.last.bottom,
+        12,
+        "the short footer stays visible after the frame shrinks",
+      );
+      measure("long");
       measure("top");
       result = measure("touch", wide);
       assert.equal(result.frame.height, 142);
@@ -410,10 +454,15 @@ test(
       result = measure("mouse", { ...wide, height: 629 });
       assert.equal(result.fine, true);
       const originalMouseField = result.card.field;
+      const desktopFrameHeight = result.frame.height;
+      const desktopScrollY = result.scrollY;
       assert.equal(result.card.visibleHint, true);
       assert.equal(result.card.described, false);
       result = measure("read", wide);
       assert.deepEqual(result.card.field, originalMouseField, "mouse placement is independent of touch geometry");
+      result = measure("read", { offsetTop: 150 });
+      assert.equal(result.frame.height, desktopFrameHeight);
+      assert.equal(result.scrollY, desktopScrollY);
       clickButton("Cancel");
       result = measure("hybridTouch", wide);
       assertControls(result, wide);
