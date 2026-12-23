@@ -2333,8 +2333,9 @@ export function createArtifactSdk(
       .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert){padding:4px}
       .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert) .lavish-heading{display:none}
       .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert) textarea{height:44px}
+      .lavish-annotation-card.is-short{padding:4px}
+      .is-short .lavish-heading{display:none}
       .lavish-annotation-card.is-toolbar{grid-template-columns:minmax(0,1fr) 44px auto;grid-template-rows:minmax(0,auto) auto 44px;column-gap:4px;padding:6px}
-      .is-toolbar .lavish-heading{display:none}
       .is-toolbar .lavish-attachments{grid-area:1/1/2/-1;min-width:0;margin:0}
       .is-toolbar .lavish-hint-alert{grid-area:2/1/3/-1}
       .is-toolbar textarea{grid-area:3/1;height:44px;padding:10px 6px}
@@ -2437,7 +2438,7 @@ export function createArtifactSdk(
       '</div><div class="lavish-row"><button class="lavish-cancel" type="button">Cancel</button><button class="lavish-send" type="button">Queue</button></div>';
     root.appendChild(card);
 
-    const touch = annotationPointer ? annotationPointer === "touch" : window.matchMedia("(pointer: coarse)").matches;
+    let touch = annotationPointer ? annotationPointer === "touch" : window.matchMedia?.("(pointer: coarse)").matches;
     // Clamp the card fully inside the viewport. Called again whenever its height
     // changes (attachment chip rows are added/removed) so a grown card never pushes
     // its Queue/Cancel buttons off the bottom of the frame (W3). Move the original
@@ -2446,20 +2447,27 @@ export function createArtifactSdk(
       if (touch) {
         const view = annotationViewport ?? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
         const compact = view.height <= 360;
+        const short = view.height <= 200;
         card.classList.add("is-touch");
         card.classList.toggle("is-compact", compact);
-        const toolbar = view.height <= 200 && view.width >= 260;
-        card.classList.toggle("is-toolbar", toolbar);
-        card.classList.toggle("is-narrow", toolbar || view.width < 340);
+        card.classList.toggle("is-short", short);
+        card.classList.toggle("is-toolbar", short);
+        card.classList.toggle("is-narrow", short || view.width < 340);
+        let width = Math.max(1, Math.min(short ? 880 : compact ? 440 : 320, view.width - 16));
+        card.style.width = width + "px";
+        card.style.maxHeight = Math.max(1, view.height - 12) + "px";
+        card.style.setProperty("--usable-height", view.height + "px");
+        const toolbar = short && textarea.offsetWidth >= 44;
+        if (short && !toolbar) {
+          card.classList.remove("is-toolbar");
+          width = Math.min(width, 440);
+          card.style.width = width + "px";
+        }
         const hint = toolbar ? "Comment…" : placeholder;
         if (textarea.placeholder !== hint) textarea.placeholder = hint;
         if (compact) textarea.setAttribute("aria-describedby", "lavish-hint");
         else textarea.removeAttribute("aria-describedby");
-        const width = Math.max(1, Math.min(toolbar ? 880 : compact ? 440 : 320, view.width - 16));
-        card.style.width = width + "px";
-        card.style.maxHeight = Math.max(1, view.height - 12) + "px";
         card.style.clipPath = view.width > 0 && view.height > 0 ? "" : "inset(50%)";
-        card.style.setProperty("--usable-height", view.height + "px");
         const bottom = view.top + view.height - card.offsetHeight - 6;
         const x = Math.min(Math.max(view.left + 8, rect.left), view.left + view.width - width - 8);
         card.style.left = (compact ? view.left + (view.width - width) / 2 : x) + "px";
@@ -2481,6 +2489,14 @@ export function createArtifactSdk(
     if (!textarea || !cancelButton || !sendButton || !attachmentsList || !attachButton || !attachInput) return;
     if (touch) positionActiveCard = positionCard;
     positionCard();
+    textarea.addEventListener("pointerdown", (event) => {
+      if (touch || event.pointerType !== "touch") return;
+      touch = true;
+      positionActiveCard = positionCard;
+      window.requestAnimationFrame(() => {
+        if (positionActiveCard === positionCard) positionCard();
+      });
+    });
 
     // The card has one notice line, shared by the neutral keyboard hint and by
     // attachment problems (the count cap, a stalled upload, a failed one). A rejected

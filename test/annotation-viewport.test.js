@@ -64,15 +64,14 @@ ${"<p>Another paragraph in the review.</p>".repeat(40)}
     }
     const root = document.querySelector("[data-lavish-ui=annotation-root]")?.shadowRoot;
     const field = root?.querySelector("textarea");
-    if (action === "type") {
+    if (action === "select") {
       editor = field;
       field.focus();
-      field.value = "Keep this draft";
       field.setSelectionRange(5, 9);
-      field.dispatchEvent(new Event("input", {bubbles: true}));
     }
-    if (action === "cancel") root.querySelector(".lavish-cancel").click();
-    if (action === "queue") root.querySelector(".lavish-send").click();
+    if (action === "resumeTouch") {
+      field.dispatchEvent(new PointerEvent("pointerdown", {pointerType: "touch", isPrimary: true, bubbles: true}));
+    }
     if (action === "scroll") window.scrollTo(0, document.documentElement.scrollHeight);
     if (action === "top") window.scrollTo(0, 0);
     setTimeout(() => {
@@ -114,6 +113,13 @@ test(
       CHROME_DEVTOOLS_AXI_AUTO_CONNECT: "0",
     };
     const browser = (...args) => run("chrome-devtools-axi", args, chromeEnv);
+    function clickButton(label) {
+      const snapshot = browser("snapshot");
+      const button = snapshot.split("\n").find((line) => line.includes(`button "${label}"`));
+      assert.ok(button, snapshot);
+      browser("click", "@" + button.trim().split(/\s+/)[0].replace(/^uid=/, ""));
+    }
+
     function evaluate(expression) {
       const output = browser("eval", expression);
       const raw = output.match(/result:\s*("(?:[^"\\]|\\.)*")/s)?.[1];
@@ -167,13 +173,14 @@ test(
         assert.ok(control.right + frame.left <= offsetLeft + width);
         assert.ok(control.top + frame.top >= offsetTop);
         assert.ok(control.bottom + frame.top <= Math.min(offsetTop + height, dock));
+        assert.ok(control.width >= 44 && control.height >= 44, `${key} keeps a 44px touch target`);
       }
     }
 
-    function assertDraft({ card }) {
+    function assertDraft({ card }, text = "Keep this draft") {
       assert.equal(card.sameEditor, true);
       assert.equal(card.focused, true);
-      assert.equal(card.text, "Keep this draft");
+      assert.equal(card.text, text);
       assert.deepEqual(card.selection, [5, 9]);
     }
 
@@ -201,11 +208,17 @@ test(
       assertControls(result, phone);
       assert.equal(result.card.described, true);
       assert.equal(result.card.visibleHint, false);
-      measure("type");
+      browser("type", "Keep this draft");
+      measure("select");
 
-      const zoom = { width: 260, height: 233, offsetLeft: 34, offsetTop: 0, scale: 1.5 };
+      const zoom = { width: 250, height: 233, offsetLeft: 34, offsetTop: 0, scale: 1.5 };
       result = measure("read", zoom);
       assertControls(result, zoom);
+      assertDraft(result);
+      const narrowZoom = { ...zoom, width: 180 };
+      result = measure("read", narrowZoom);
+      assertControls(result, narrowZoom);
+      assert.ok(result.card.field.bottom <= result.card.cancel.top, "controls stack when a row is too narrow");
       assertDraft(result);
       result = measure("read", { ...zoom, width: 0 });
       assert.equal(result.card.queue.hit, false);
@@ -222,7 +235,9 @@ test(
       assertDraft(result);
       assert.equal(result.card.visibleHint, true);
       assert.equal(result.card.described, false);
-      assert.equal(measure("cancel").card, null);
+      assertControls(measure("read", zoom), zoom);
+      clickButton("Cancel");
+      assert.equal(measure("read").card, null);
 
       browser("emulate", "--viewport", "871x629x1,mobile,touch");
       result = measure("scroll", { width: 871, height: 547, offsetLeft: 0, offsetTop: 0, scale: 1 });
@@ -238,14 +253,23 @@ test(
       assert.equal(result.frame.height, 142);
       assertControls(result, wide);
       assert.ok(result.card.width > 440, "the wide toolbar leaves more room for typing");
-      measure("type");
+      browser("type", "Keep this draft");
+      measure("select");
 
-      const wideZoom = { width: 560, height: 430, offsetLeft: 0, offsetTop: 180, scale: 1.5 };
+      const wideZoom = { width: 420, height: 130, offsetLeft: 0, offsetTop: 280, scale: 2 };
       result = measure("read", wideZoom);
+      assert.ok(result.frame.bottom >= 410, "the zoomed frame reaches the visible bottom at y=410");
       assertControls(result, wideZoom);
       assertDraft(result);
-      assert.equal(measure("queue").card, null);
-      browser("wait", "Keep this draft");
+      assertControls(measure("read", wide), wide);
+      clickButton("Queue");
+      assert.equal(measure("read").card, null);
+      assert.deepEqual(
+        evaluate(
+          `() => JSON.stringify([...document.querySelectorAll("#queuedLog .bubble-text")].map(el => el.textContent))`,
+        ),
+        ["Keep this draft"],
+      );
 
       browser("emulate", "--viewport", "871x629x1");
       result = measure("mouse", { ...wide, height: 629 });
@@ -255,10 +279,22 @@ test(
       assert.equal(result.card.described, false);
       result = measure("read", wide);
       assert.deepEqual(result.card.field, originalMouseField, "mouse placement is independent of touch geometry");
-      measure("cancel");
+      clickButton("Cancel");
       result = measure("hybridTouch", wide);
       assertControls(result, wide);
       assert.equal(result.card.visibleHint, false);
+      const restoredDraft = "Recover this draft";
+      browser("type", restoredDraft);
+      assert.equal(measure("read").card.text, restoredDraft);
+      browser("reload");
+      browser("wait", "Cancel");
+      result = measure("select", { ...wide, height: 629 });
+      assert.equal(result.fine, true);
+      assert.equal(result.card.visibleHint, true);
+      assertDraft(result, restoredDraft);
+      result = measure("resumeTouch", wide);
+      assertControls(result, wide);
+      assertDraft(result, restoredDraft);
     } finally {
       try {
         browser("stop");

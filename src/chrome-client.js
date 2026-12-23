@@ -1407,22 +1407,21 @@ function syncVisualViewport() {
   if (!root || !root.style || typeof root.style.setProperty !== "function") return;
   const viewport = window.visualViewport;
   const height = viewport ? viewport.height : window.innerHeight;
-  const top = viewport ? viewport.offsetTop : 0;
+  const y = viewport?.offsetTop ?? 0;
   if (!Number.isFinite(height) || height < 0) return;
   root.style.setProperty("--vv-height", Math.round(height) + "px");
-  root.style.setProperty("--vv-top", Math.round(Math.max(0, top || 0)) + "px");
+  root.style.setProperty("--vv-top", Math.round(Math.max(0, y)) + "px");
 
-  const scale = viewport?.scale || 1;
-  const wideHeight = scale === 1 ? height + Math.max(0, top) : height * scale;
-  root.style.setProperty("--wide-touch-height", Math.round(wideHeight) + "px");
+  const visibleBottom = y + height;
+  root.style.setProperty("--vv-bottom", Math.ceil(visibleBottom) + "px");
+  root.style.setProperty("--wide-touch-height", Math.round(height * (viewport?.scale || 1)) + "px");
   const rect = frame.getBoundingClientRect();
   const x = viewport?.offsetLeft ?? 0;
-  const y = top || 0;
   const left = Math.max(x, rect.left);
   const visibleTop = Math.max(y, rect.top);
   const right = Math.min(rect.right, x + (viewport?.width ?? window.innerWidth));
   const dock = isMobileSheet() ? panel.getBoundingClientRect().top : rect.bottom;
-  const bottom = Math.min(rect.bottom, y + height, dock);
+  const bottom = Math.min(rect.bottom, visibleBottom, dock);
   postToFrame({
     type: "lavish:annotationViewport",
     left: left - rect.left,
