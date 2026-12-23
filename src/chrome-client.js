@@ -1413,8 +1413,7 @@ function syncVisualViewport() {
   root.style.setProperty("--vv-top", Math.round(Math.max(0, y)) + "px");
 
   const visibleBottom = y + height;
-  root.style.setProperty("--vv-bottom", Math.ceil(visibleBottom) + "px");
-  root.style.setProperty("--wide-touch-height", Math.round(height * (viewport?.scale || 1)) + "px");
+  root.style.setProperty("--wide-touch-height", (viewport?.scale ?? 1) === 1 ? Math.ceil(height) + "px" : "");
   const rect = frame.getBoundingClientRect();
   const x = viewport?.offsetLeft ?? 0;
   const left = Math.max(x, rect.left);

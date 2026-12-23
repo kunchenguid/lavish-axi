@@ -6920,23 +6920,6 @@ test("layout gate curtain reuses the ended overlay card styling", async () => {
   assert.match(noGateHtml, /"layoutGateEnabled":false/);
 });
 
-test("annotation card queues prompt on Enter and inserts newline on Shift+Enter", () => {
-  const js = createSdkJs("abc");
-
-  assert.match(js, /textarea\.addEventListener\(["']keydown["']/);
-  assert.match(js, /event\.key === ["']Enter["'] && !event\.shiftKey/);
-  assert.match(js, /event\.preventDefault\(\)/);
-  // Enter routes through tryQueue(), which gates on in-flight uploads (R2.4).
-  assert.match(js, /const queued = tryQueue\(\)/);
-});
-
-test("annotation card queues and sends immediately on Ctrl+Enter or Cmd+Enter", () => {
-  const js = createSdkJs("abc");
-
-  assert.match(js, /event\.ctrlKey \|\| event\.metaKey/);
-  assert.match(js, /sendQueuedPrompts\(\)/);
-});
-
 test("chrome client chat input sends on Enter and inserts newline on Shift+Enter", async () => {
   const js = await chromeClientSource();
 

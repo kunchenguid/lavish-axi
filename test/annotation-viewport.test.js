@@ -48,7 +48,7 @@ ${"<p>Another paragraph in the review.</p>".repeat(40)}
     const rect = box(el);
     return {
       ...rect,
-      hit: root.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === el
+      hit: el.contains(root.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
     };
   }
   window.addEventListener("message", (event) => {
@@ -72,17 +72,27 @@ ${"<p>Another paragraph in the review.</p>".repeat(40)}
     if (action === "resumeTouch") {
       field.dispatchEvent(new PointerEvent("pointerdown", {pointerType: "touch", isPrimary: true, bubbles: true}));
     }
+    if (action === "attach") {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(["not an image"], "broken.png", {type: "image/png"}));
+      field.parentElement.dispatchEvent(new DragEvent("drop", {bubbles: true, cancelable: true, dataTransfer}));
+    }
+    if (action === "showAttachment") root.querySelector(".lavish-attachment-remove").scrollIntoView({block: "center"});
+    if (action === "showQueue") root.querySelector(".lavish-send").scrollIntoView({block: "center"});
     if (action === "scroll") window.scrollTo(0, document.documentElement.scrollHeight);
     if (action === "top") window.scrollTo(0, 0);
     setTimeout(() => {
       const field = root?.querySelector("textarea");
       const button = (label) => [...root.querySelectorAll("button")].find((el) => el.textContent === label);
       const hint = root?.querySelector(".lavish-hint");
+      const remove = root?.querySelector(".lavish-attachment-remove");
+      const retry = root?.querySelector(".lavish-attachment-retry");
       parent.postMessage({fixtureResult: {
         viewportKeys, scrollY, last: box(last),
         fine: matchMedia("(pointer: fine)").matches,
         card: field ? {
           field: inspect(field, root), cancel: inspect(button("Cancel"), root), queue: inspect(button("Queue"), root),
+          remove: remove ? inspect(remove, root) : null, retry: retry ? inspect(retry, root) : null,
           width: box(field.parentElement).width, text: field.value, sameEditor: editor === field,
           selection: [field.selectionStart, field.selectionEnd], focused: root.activeElement === field,
           described: field.getAttribute("aria-describedby") === hint.id,
@@ -138,8 +148,8 @@ test(
           for (const [key, value] of Object.entries(viewport)) {
             Object.defineProperty(visualViewport, key, {configurable: true, value});
           }
-          visualViewport.dispatchEvent(new Event("resize"));
-          visualViewport.dispatchEvent(new Event("scroll"));
+          const moved = Object.keys(viewport).every(key => key === "offsetTop" || key === "offsetLeft");
+          visualViewport.dispatchEvent(new Event(moved ? "scroll" : "resize"));
         }
         const toggle = ${JSON.stringify(toggle)};
         if (toggle) document.getElementById(toggle).click();
@@ -220,6 +230,28 @@ test(
       assertControls(result, narrowZoom);
       assert.ok(result.card.field.bottom <= result.card.cancel.top, "controls stack when a row is too narrow");
       assertDraft(result);
+
+      const shallowToolbar = { ...zoom, height: 200 };
+      measure("attach", shallowToolbar);
+      browser("wait", "Retry");
+      result = measure("showQueue");
+      assert.ok(result.card.queue.hit && result.card.queue.frameHit);
+      clickButton("Queue");
+      for (const viewport of [shallowToolbar, narrowZoom]) {
+        result = measure("showAttachment", viewport);
+        for (const button of [result.card.remove, result.card.retry]) {
+          assert.ok(button.hit && button.frameHit, "the failed upload can be retried or removed by scrolling");
+        }
+        assert.equal(result.card.sameEditor, true);
+        assert.equal(result.card.text, "Keep this draft");
+        assert.deepEqual(result.card.selection, [5, 9]);
+      }
+      clickButton("Remove image");
+      result = measure("select", narrowZoom);
+      assert.equal(result.card.remove, null);
+      assertControls(result, narrowZoom);
+      assertDraft(result);
+
       result = measure("read", { ...zoom, width: 0 });
       assert.equal(result.card.queue.hit, false);
       assertDraft(result);
@@ -247,6 +279,16 @@ test(
       const settled = measure("read");
       assert.equal(settled.scrollY, result.scrollY);
       assert.ok(settled.last.bottom + settled.frame.top <= 547.5, "the last line stays visible after scrolling");
+
+      const zoomedFooter = { width: 435.5, height: 273.5, offsetLeft: 0, offsetTop: 355.5, scale: 2 };
+      const footer = measure("scroll", zoomedFooter);
+      assert.ok(footer.last.bottom + footer.frame.top <= 629, "the last line is visible when panned to the bottom");
+      for (const offsetTop of [280, 350, zoomedFooter.offsetTop]) {
+        result = measure("read", { offsetTop });
+        assert.equal(result.frame.height, footer.frame.height, "panning keeps the frame height stable");
+        assert.equal(result.scrollY, footer.scrollY, "panning keeps the document scroll position stable");
+      }
+      assert.ok(result.last.bottom + result.frame.top <= 629, "the last line is still visible after panning back");
       measure("top", { width: 871, height: 629, offsetLeft: 0, offsetTop: 0, scale: 1 });
       const wide = { width: 871, height: 198, offsetLeft: 0, offsetTop: 0, scale: 1 };
       result = measure("touch", wide);
