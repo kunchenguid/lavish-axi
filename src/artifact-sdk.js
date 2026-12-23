@@ -2652,6 +2652,15 @@ export function createArtifactSdk(
       const { left, top, width, height } = msg;
       if (![left, top, width, height].every(Number.isFinite) || width < 0 || height < 0) return;
       annotationViewport = { left, top, width, height };
+      const scroller = document.scrollingElement;
+      if (scroller && msg.previousFrameHeight > window.innerHeight) {
+        // A taller frame can clamp a reader at the bottom. When the frame shrinks again,
+        // follow the last paragraph only if the reader is still at the former bottom.
+        const previousBottom = scroller.scrollHeight - msg.previousFrameHeight;
+        if (previousBottom > 0 && Math.abs(scroller.scrollTop - previousBottom) < 1) {
+          window.scrollTo({ top: scroller.scrollHeight, behavior: "instant" });
+        }
+      }
       positionActiveCard?.();
       return;
     }

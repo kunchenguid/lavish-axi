@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
+import WebSocket from "ws";
 
 const runBrowserE2e = process.env.LAVISH_AXI_BROWSER_E2E === "1";
 
@@ -77,9 +79,12 @@ ${"<p>Another paragraph in the review.</p>".repeat(40)}
       dataTransfer.items.add(new File(["not an image"], "broken.png", {type: "image/png"}));
       field.parentElement.dispatchEvent(new DragEvent("drop", {bubbles: true, cancelable: true, dataTransfer}));
     }
-    if (action === "focusQueue") root.querySelector(".lavish-send").focus({preventScroll: true});
-    if (action === "scroll") window.scrollTo(0, document.documentElement.scrollHeight);
+    if (action === "scrollUnanchored") document.documentElement.style.overflowAnchor = "none";
+    if (action === "scroll" || action === "scrollUnanchored") {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+    }
     if (action === "top") window.scrollTo(0, 0);
+    if (action === "middle") window.scrollTo(0, 300);
     setTimeout(() => {
       const field = root?.querySelector("textarea");
       const button = (label) => [...root.querySelectorAll("button")].find((el) => el.textContent === label);
@@ -92,7 +97,7 @@ ${"<p>Another paragraph in the review.</p>".repeat(40)}
         card: field ? {
           field: inspect(field, root), cancel: inspect(button("Cancel"), root), queue: inspect(button("Queue"), root),
           remove: remove ? inspect(remove, root) : null, retry: retry ? inspect(retry, root) : null,
-          width: box(field.parentElement).width, scrollTop: field.parentElement.scrollTop,
+          bounds: box(field.parentElement), scrollTop: field.parentElement.scrollTop,
           text: field.value, sameEditor: editor === field,
           selection: [field.selectionStart, field.selectionEnd], focused: root.activeElement === field,
           described: field.getAttribute("aria-describedby") === hint.id,
@@ -121,6 +126,7 @@ test(
       CHROME_DEVTOOLS_AXI_SESSION: `lavish-annotation-viewport-${process.pid}`,
       CHROME_DEVTOOLS_AXI_USER_DATA_DIR: path.join(temp, "chrome"),
       CHROME_DEVTOOLS_AXI_AUTO_CONNECT: "0",
+      CHROME_DEVTOOLS_AXI_CHROME_ARGS: "--remote-debugging-port=0",
     };
     const browser = (...args) => run("chrome-devtools-axi", args, chromeEnv);
     function clickButton(label) {
@@ -194,10 +200,36 @@ test(
       assert.deepEqual(card.selection, [5, 9]);
     }
 
-    function scrollCard(key) {
-      browser("press", key);
-      browser("wait", "300");
+    let debuggerUrl;
+    async function gesture(method, params) {
+      const socket = new WebSocket(debuggerUrl);
+      try {
+        await once(socket, "open");
+        const reply = once(socket, "message");
+        socket.send(JSON.stringify({ id: 1, method, params: { ...params, gestureSourceType: "touch" } }));
+        const [message] = await reply;
+        assert.equal(JSON.parse(message.toString()).error, undefined);
+      } finally {
+        socket.close();
+      }
+    }
+
+    async function swipeCard({ card, frame }, yDistance) {
+      const { left, top, width, height } = card.bounds;
+      await gesture("Input.synthesizeScrollGesture", {
+        x: frame.left + left + width / 2,
+        y: frame.top + top + height * (yDistance > 0 ? 0.25 : 0.75),
+        yDistance,
+      });
       return measure("read");
+    }
+
+    async function tapControl({ frame }, control) {
+      assert.ok(control.hit && control.frameHit, `the touch target is visible: ${JSON.stringify(control)}`);
+      await gesture("Input.synthesizeTapGesture", {
+        x: frame.left + control.x + control.width / 2,
+        y: frame.top + control.y + control.height / 2,
+      });
     }
 
     try {
@@ -210,6 +242,12 @@ test(
       browser("emulate", "--viewport", "386x608x1,mobile,touch");
       browser("open", url);
       browser("wait", "Annotate this paragraph.");
+      const [debugPort] = (
+        await readFile(path.join(chromeEnv.CHROME_DEVTOOLS_AXI_USER_DATA_DIR, "DevToolsActivePort"), "utf8")
+      ).split("\n");
+      const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+      debuggerUrl = targets.find((target) => target.url === url)?.webSocketDebuggerUrl;
+      assert.ok(debuggerUrl, "the isolated review tab has a DevTools endpoint");
       evaluate(`() => {
         const style = document.createElement("style");
         style.textContent = ".panel, .panel-scrim {transition: none !important}";
@@ -224,6 +262,9 @@ test(
       assertControls(result, phone);
       assert.equal(result.card.described, true);
       assert.equal(result.card.visibleHint, false);
+      clickButton("Cancel");
+      assert.equal(measure("read").card, null);
+      measure("touch");
       browser("type", "Keep this draft");
       measure("select");
 
@@ -240,23 +281,22 @@ test(
       const shallowToolbar = { ...zoom, height: 200 };
       measure("attach", shallowToolbar);
       browser("wait", "Retry");
-      const beforeQueue = measure("focusQueue");
+      const beforeQueue = measure("read");
       assert.equal(beforeQueue.card.queue.hit, false);
-      result = scrollCard("End");
+      result = await swipeCard(beforeQueue, -75);
       assert.ok(result.card.scrollTop > beforeQueue.card.scrollTop);
-      assert.ok(result.card.queue.hit && result.card.queue.frameHit);
-      clickButton("Queue");
+      await tapControl(result, result.card.queue);
       for (const viewport of [shallowToolbar, narrowZoom]) {
-        measure("focusQueue", viewport);
-        const bottom = scrollCard("End");
-        assert.equal(bottom.card.remove.hit, false);
-        result = scrollCard("Home");
-        assert.ok(result.card.scrollTop < bottom.card.scrollTop);
-        while ((!result.card.remove.hit || !result.card.retry.hit) && result.card.scrollTop < bottom.card.scrollTop) {
-          const previousScrollTop = result.card.scrollTop;
-          result = scrollCard("ArrowDown");
-          assert.ok(result.card.scrollTop > previousScrollTop, "the card scrolls towards the attachment");
-        }
+        const scrolled = await swipeCard(measure("read", viewport), -130);
+        assert.ok(scrolled.card.remove.bottom <= scrolled.card.bounds.top, "the failed chip has scrolled out of view");
+        // A downward swipe brings the failed chip back into the middle of the card.
+        result = await swipeCard(
+          scrolled,
+          scrolled.card.bounds.top +
+            scrolled.card.bounds.height / 2 -
+            (scrolled.card.remove.y + scrolled.card.remove.height / 2),
+        );
+        assert.ok(result.card.scrollTop < scrolled.card.scrollTop);
         for (const button of [result.card.remove, result.card.retry]) {
           assert.ok(
             button.hit && button.frameHit,
@@ -267,7 +307,7 @@ test(
         assert.equal(result.card.text, "Keep this draft");
         assert.deepEqual(result.card.selection, [5, 9]);
       }
-      clickButton("Remove image");
+      await tapControl(result, result.card.remove);
       result = measure("select", narrowZoom);
       assert.equal(result.card.remove, null);
       assertControls(result, narrowZoom);
@@ -288,9 +328,16 @@ test(
       assertDraft(result);
       assert.equal(result.card.visibleHint, true);
       assert.equal(result.card.described, false);
-      assertControls(measure("read", zoom), zoom);
-      clickButton("Cancel");
+      result = measure("read", narrowZoom);
+      assertControls(result, narrowZoom);
+      await tapControl(result, result.card.queue);
       assert.equal(measure("read").card, null);
+      evaluate(`() => {
+        const entry = document.querySelector("#queuedLog .bubble-text");
+        if (entry?.textContent !== "Keep this draft") throw new Error("The recovered draft was not queued");
+        document.querySelector("#queuedLog .queued-remove").click();
+        return JSON.stringify(true);
+      }`);
 
       browser("emulate", "--viewport", "871x629x1,mobile,touch");
       result = measure("scroll", { width: 871, height: 547, offsetLeft: 0, offsetTop: 0, scale: 1 });
@@ -310,12 +357,31 @@ test(
         assert.equal(result.scrollY, footer.scrollY, "panning keeps the document scroll position stable");
       }
       assert.ok(result.last.bottom + result.frame.top <= 629, "the last line is still visible after panning back");
-      measure("top", { width: 871, height: 629, offsetLeft: 0, offsetTop: 0, scale: 1 });
       const wide = { width: 871, height: 198, offsetLeft: 0, offsetTop: 0, scale: 1 };
+      for (const action of ["scroll", "scrollUnanchored"]) {
+        measure("top", wide);
+        const footerAtRest = measure(action);
+        assert.ok(footerAtRest.scrollY > 0, "the fixture requires scrolling to reach the last paragraph");
+        for (const offsetTop of [0, 150, 0]) {
+          result = measure("read", { offsetTop });
+          assert.ok(
+            result.last.top + result.frame.top >= offsetTop &&
+              result.last.bottom + result.frame.top <= offsetTop + wide.height,
+            `the last paragraph stays visible after ${action} at offset ${offsetTop}: ${JSON.stringify(result)}`,
+          );
+        }
+        assert.equal(result.scrollY, footerAtRest.scrollY, "returning to offset zero keeps the reader at the bottom");
+      }
+      const middle = measure("middle");
+      assert.equal(middle.scrollY, 300);
+      for (const offsetTop of [150, 0]) {
+        assert.equal(measure("read", { offsetTop }).scrollY, middle.scrollY, "other readers keep their place");
+      }
+      measure("top");
       result = measure("touch", wide);
       assert.equal(result.frame.height, 142);
       assertControls(result, wide);
-      assert.ok(result.card.width > 440, "the wide toolbar leaves more room for typing");
+      assert.ok(result.card.bounds.width > 440, "the wide toolbar leaves more room for typing");
       browser("type", "Keep this draft");
       measure("select");
 
