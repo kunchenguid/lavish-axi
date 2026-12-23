@@ -77,8 +77,7 @@ ${"<p>Another paragraph in the review.</p>".repeat(40)}
       dataTransfer.items.add(new File(["not an image"], "broken.png", {type: "image/png"}));
       field.parentElement.dispatchEvent(new DragEvent("drop", {bubbles: true, cancelable: true, dataTransfer}));
     }
-    if (action === "showAttachment") root.querySelector(".lavish-attachment-remove").scrollIntoView({block: "center"});
-    if (action === "showQueue") root.querySelector(".lavish-send").scrollIntoView({block: "center"});
+    if (action === "focusQueue") root.querySelector(".lavish-send").focus({preventScroll: true});
     if (action === "scroll") window.scrollTo(0, document.documentElement.scrollHeight);
     if (action === "top") window.scrollTo(0, 0);
     setTimeout(() => {
@@ -93,7 +92,8 @@ ${"<p>Another paragraph in the review.</p>".repeat(40)}
         card: field ? {
           field: inspect(field, root), cancel: inspect(button("Cancel"), root), queue: inspect(button("Queue"), root),
           remove: remove ? inspect(remove, root) : null, retry: retry ? inspect(retry, root) : null,
-          width: box(field.parentElement).width, text: field.value, sameEditor: editor === field,
+          width: box(field.parentElement).width, scrollTop: field.parentElement.scrollTop,
+          text: field.value, sameEditor: editor === field,
           selection: [field.selectionStart, field.selectionEnd], focused: root.activeElement === field,
           described: field.getAttribute("aria-describedby") === hint.id,
           visibleHint: hint.getClientRects().length > 0 && hint.textContent.includes("Enter to queue")
@@ -194,6 +194,12 @@ test(
       assert.deepEqual(card.selection, [5, 9]);
     }
 
+    function scrollCard(key) {
+      browser("press", key);
+      browser("wait", "300");
+      return measure("read");
+    }
+
     try {
       const artifact = path.join(temp, "review.html");
       await writeFile(artifact, artifactHtml);
@@ -234,13 +240,28 @@ test(
       const shallowToolbar = { ...zoom, height: 200 };
       measure("attach", shallowToolbar);
       browser("wait", "Retry");
-      result = measure("showQueue");
+      const beforeQueue = measure("focusQueue");
+      assert.equal(beforeQueue.card.queue.hit, false);
+      result = scrollCard("End");
+      assert.ok(result.card.scrollTop > beforeQueue.card.scrollTop);
       assert.ok(result.card.queue.hit && result.card.queue.frameHit);
       clickButton("Queue");
       for (const viewport of [shallowToolbar, narrowZoom]) {
-        result = measure("showAttachment", viewport);
+        measure("focusQueue", viewport);
+        const bottom = scrollCard("End");
+        assert.equal(bottom.card.remove.hit, false);
+        result = scrollCard("Home");
+        assert.ok(result.card.scrollTop < bottom.card.scrollTop);
+        while ((!result.card.remove.hit || !result.card.retry.hit) && result.card.scrollTop < bottom.card.scrollTop) {
+          const previousScrollTop = result.card.scrollTop;
+          result = scrollCard("ArrowDown");
+          assert.ok(result.card.scrollTop > previousScrollTop, "the card scrolls towards the attachment");
+        }
         for (const button of [result.card.remove, result.card.retry]) {
-          assert.ok(button.hit && button.frameHit, "the failed upload can be retried or removed by scrolling");
+          assert.ok(
+            button.hit && button.frameHit,
+            `the failed upload can be retried or removed by scrolling: ${JSON.stringify({ viewport, card: result.card, dock: result.dock })}`,
+          );
         }
         assert.equal(result.card.sameEditor, true);
         assert.equal(result.card.text, "Keep this draft");
@@ -297,6 +318,12 @@ test(
       assert.ok(result.card.width > 440, "the wide toolbar leaves more room for typing");
       browser("type", "Keep this draft");
       measure("select");
+
+      const shiftedWide = { ...wide, offsetTop: 150 };
+      result = measure("read", { offsetTop: shiftedWide.offsetTop });
+      assert.equal(result.frame.bottom, 348);
+      assertControls(result, shiftedWide);
+      assertDraft(result);
 
       const wideZoom = { width: 420, height: 130, offsetLeft: 0, offsetTop: 280, scale: 2 };
       result = measure("read", wideZoom);
