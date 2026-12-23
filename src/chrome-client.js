@@ -1356,6 +1356,7 @@ function applySheetState() {
   panelToggle.setAttribute("aria-expanded", open ? "true" : "false");
   panelToggle.setAttribute("aria-label", open ? "Hide conversation" : "Show conversation");
   renderSheetSummary();
+  syncVisualViewport();
 }
 
 // What the closed dock says. One line, most actionable state first: work the user has queued,
@@ -1407,19 +1408,13 @@ function syncVisualViewport() {
   const viewport = window.visualViewport;
   const height = viewport ? viewport.height : window.innerHeight;
   const top = viewport ? viewport.offsetTop : 0;
-  if (!(height > 0)) return;
+  if (!Number.isFinite(height) || height < 0) return;
   root.style.setProperty("--vv-height", Math.round(height) + "px");
   root.style.setProperty("--vv-top", Math.round(Math.max(0, top || 0)) + "px");
 
-  // A sandboxed iframe sees its layout viewport, not the keyboard or pinch pan.
-  // Send CSS pixels relative to the frame, including on wide touch foldables.
-  if (!window.matchMedia?.("(pointer: coarse)").matches) return;
-  // Fit the whole wide frame, not just the overlay. Keep the last unzoomed
-  // height while panning so the page doesn't reflow under the user's fingers.
-  if (!isMobileSheet() && viewport?.scale === 1 && top === 0) {
-    root.style.setProperty("--wide-touch-height", Math.round(height) + "px");
-  }
-  if (!artifactLoadToken) return;
+  const scale = viewport?.scale || 1;
+  const wideHeight = scale === 1 ? height + Math.max(0, top) : height * scale;
+  root.style.setProperty("--wide-touch-height", Math.round(wideHeight) + "px");
   const rect = frame.getBoundingClientRect();
   const x = viewport?.offsetLeft ?? 0;
   const y = top || 0;
@@ -1428,14 +1423,12 @@ function syncVisualViewport() {
   const right = Math.min(rect.right, x + (viewport?.width ?? window.innerWidth));
   const dock = isMobileSheet() ? panel.getBoundingClientRect().top : rect.bottom;
   const bottom = Math.min(rect.bottom, y + height, dock);
-  if (right <= left || bottom <= visibleTop) return;
   postToFrame({
     type: "lavish:annotationViewport",
-    artifact_load_token: artifactLoadToken,
     left: left - rect.left,
     top: visibleTop - rect.top,
-    width: right - left,
-    height: bottom - visibleTop,
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - visibleTop),
   });
 }
 
@@ -1447,6 +1440,7 @@ function clearSheetDrag() {
   sheetDrag = null;
   panel.classList.remove("is-dragging");
   panel.style.transform = "";
+  syncVisualViewport();
 }
 
 function finishSheetDrag(event) {
@@ -1485,6 +1479,7 @@ panelHead.addEventListener("pointermove", (event) => {
   panel.style.transform = sheetOpen
     ? "translateY(" + Math.max(0, offset) + "px)"
     : "translateY(calc(100% - var(--dock-h) - env(safe-area-inset-bottom, 0px) + " + Math.min(0, offset) + "px))";
+  syncVisualViewport();
 });
 panelHead.addEventListener("pointerup", finishSheetDrag);
 panelHead.addEventListener("pointercancel", (event) => {
@@ -1515,9 +1510,11 @@ if (window.visualViewport && typeof window.visualViewport.addEventListener === "
 }
 window.addEventListener("resize", syncVisualViewport);
 window.addEventListener("orientationchange", syncVisualViewport);
-panel.addEventListener("transitionend", (event) => {
-  if (event.target === panel && event.propertyName === "transform") syncVisualViewport();
-});
+for (const type of /** @type {const} */ (["transitionend", "transitioncancel"])) {
+  panel.addEventListener(type, (event) => {
+    if (event.target === panel && event.propertyName === "transform") syncVisualViewport();
+  });
+}
 syncVisualViewport();
 
 // ---- Desktop conversation panel collapse ----

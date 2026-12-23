@@ -2157,6 +2157,7 @@ export function createArtifactSdk(
   // ---------------------------------------------------------------------------
 
   let activeCardContext = null;
+  let annotationPointer = "";
   let annotationViewport = null;
   let positionActiveCard = null;
   let reviewStateTimer = 0;
@@ -2421,7 +2422,7 @@ export function createArtifactSdk(
     card.innerHTML =
       '<div class="lavish-heading">' +
       heading +
-      '</div><textarea aria-describedby="lavish-hint" placeholder="' +
+      '</div><textarea placeholder="' +
       placeholder +
       '"></textarea><div class="lavish-attachments" data-attachments hidden></div>' +
       '<div class="lavish-attach-row"><button class="lavish-attach" type="button">' +
@@ -2436,25 +2437,28 @@ export function createArtifactSdk(
       '</div><div class="lavish-row"><button class="lavish-cancel" type="button">Cancel</button><button class="lavish-send" type="button">Queue</button></div>';
     root.appendChild(card);
 
+    const touch = annotationPointer ? annotationPointer === "touch" : window.matchMedia("(pointer: coarse)").matches;
     // Clamp the card fully inside the viewport. Called again whenever its height
     // changes (attachment chip rows are added/removed) so a grown card never pushes
     // its Queue/Cancel buttons off the bottom of the frame (W3). Move the original
     // node so the focused editor, selection and pending uploads survive a resize.
     function positionCard() {
-      // Trust the touch host: a sandboxed subframe may report a mouse.
-      if (annotationViewport || window.matchMedia?.("(pointer: coarse)").matches) {
+      if (touch) {
         const view = annotationViewport ?? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
-        const compact = view.height <= 360 || view.width < 300;
-        card.classList.toggle("is-touch", true);
+        const compact = view.height <= 360;
+        card.classList.add("is-touch");
         card.classList.toggle("is-compact", compact);
-        const toolbar = view.height <= 200 && view.width >= 280;
+        const toolbar = view.height <= 200 && view.width >= 260;
         card.classList.toggle("is-toolbar", toolbar);
         card.classList.toggle("is-narrow", toolbar || view.width < 340);
         const hint = toolbar ? "Comment…" : placeholder;
-        if (textarea && textarea.placeholder !== hint) textarea.placeholder = hint;
+        if (textarea.placeholder !== hint) textarea.placeholder = hint;
+        if (compact) textarea.setAttribute("aria-describedby", "lavish-hint");
+        else textarea.removeAttribute("aria-describedby");
         const width = Math.max(1, Math.min(toolbar ? 880 : compact ? 440 : 320, view.width - 16));
         card.style.width = width + "px";
         card.style.maxHeight = Math.max(1, view.height - 12) + "px";
+        card.style.clipPath = view.width > 0 && view.height > 0 ? "" : "inset(50%)";
         card.style.setProperty("--usable-height", view.height + "px");
         const bottom = view.top + view.height - card.offsetHeight - 6;
         const x = Math.min(Math.max(view.left + 8, rect.left), view.left + view.width - width - 8);
@@ -2475,7 +2479,7 @@ export function createArtifactSdk(
     const attachInput = /** @type {HTMLInputElement | null} */ (card.querySelector(".lavish-attach-input"));
     const attachNotice = /** @type {HTMLDivElement | null} */ (card.querySelector(".lavish-hint"));
     if (!textarea || !cancelButton || !sendButton || !attachmentsList || !attachButton || !attachInput) return;
-    positionActiveCard = positionCard;
+    if (touch) positionActiveCard = positionCard;
     positionCard();
 
     // The card has one notice line, shared by the neutral keyboard hint and by
@@ -2633,9 +2637,8 @@ export function createArtifactSdk(
     if (event.source !== parent) return;
     const msg = event.data || {};
     if (msg.type === "lavish:annotationViewport") {
-      if (!artifactLoadToken || msg.artifact_load_token !== artifactLoadToken) return;
       const { left, top, width, height } = msg;
-      if (![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return;
+      if (![left, top, width, height].every(Number.isFinite) || width < 0 || height < 0) return;
       annotationViewport = { left, top, width, height };
       positionActiveCard?.();
       return;
@@ -2735,6 +2738,14 @@ export function createArtifactSdk(
       });
     },
     { passive: true },
+  );
+
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (event.isPrimary && !isLavishUi(event.target)) annotationPointer = event.pointerType;
+    },
+    true,
   );
 
   document.addEventListener(
