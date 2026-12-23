@@ -2437,10 +2437,8 @@ export function createArtifactSdk(
     root.appendChild(card);
 
     let touch = annotationPointer ? annotationPointer === "touch" : window.matchMedia?.("(pointer: coarse)").matches;
-    // Clamp the card fully inside the viewport. Called again whenever its height
-    // changes (attachment chip rows are added/removed) so a grown card never pushes
-    // its Queue/Cancel buttons off the bottom of the frame (W3). Move the original
-    // node so the focused editor, selection and pending uploads survive a resize.
+    // Reposition after attachment rows change height. Keep the original node on
+    // resize so the editor retains focus, selection, and pending uploads.
     function positionCard() {
       if (touch) {
         const view = annotationViewport ?? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
