@@ -1728,6 +1728,7 @@ iframe {
 iframe#artifact {
   /* Let the artifact follow the system instead of inheriting the dark chrome. */
   color-scheme: light dark;
+  background: Canvas;
 }
 body.layout-gate-active iframe#artifact {
   opacity: 0;
