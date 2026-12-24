@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.104](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.103...lavish-axi-v0.1.104) (2026-12-24)
+
+
+### Bug Fixes
+
+* **chrome:** let the artifact follow the system color scheme ([#545](https://github.com/kunchenguid/lavish-axi/issues/545)) ([6e34d63](https://github.com/kunchenguid/lavish-axi/commit/6e34d63a4a0ae0baa2ff622a1bde8f9846339257))
+
 ## [0.1.103](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.102...lavish-axi-v0.1.103) (2026-12-22)
 
 
