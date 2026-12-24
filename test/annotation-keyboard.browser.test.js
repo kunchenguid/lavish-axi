@@ -108,3 +108,84 @@ test(
     }
   },
 );
+
+// A system-following page with no painted background of its own: it relies on the Canvas color.
+const SCHEME_ARTIFACT_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>e2e-scheme</title><style>:root{color-scheme:light dark}</style></head>
+<body>
+<p id="probe"></p>
+<script>
+var swatch = document.createElement("div");
+swatch.style.background = "Canvas";
+document.body.appendChild(swatch);
+document.getElementById("probe").textContent =
+  "frame-dark=" + matchMedia("(prefers-color-scheme: dark)").matches +
+  " frame-canvas=" + getComputedStyle(swatch).backgroundColor.replace(/\\s+/g, "");
+</script>
+</body>
+</html>
+`;
+
+test(
+  "the artifact follows the host color scheme while the editor chrome stays dark",
+  { skip: !runBrowserE2e, timeout: 180_000 },
+  async () => {
+    const temp = await mkdtemp(path.join(tmpdir(), "lavish-scheme-e2e-"));
+    const port = await freePort();
+    const lavishEnv = {
+      LAVISH_AXI_PORT: String(port),
+      LAVISH_AXI_STATE_DIR: path.join(temp, "state"),
+      LAVISH_AXI_NO_OPEN: "1",
+      LAVISH_AXI_TELEMETRY: "0",
+      LAVISH_AXI_HOST: "127.0.0.1",
+      LAVISH_AXI_LINK_HOST: "127.0.0.1",
+    };
+    const chromeEnv = {
+      CHROME_DEVTOOLS_AXI_SESSION: `lavish-scheme-e2e-${process.pid}`,
+      CHROME_DEVTOOLS_AXI_USER_DATA_DIR: path.join(temp, "chrome"),
+    };
+    const browser = (...args) => run("chrome-devtools-axi", args, chromeEnv);
+    function evaluate(expression) {
+      const output = browser("eval", expression);
+      const raw = output.match(/result:\s*("(?:[^"\\]|\\.)*")/s)?.[1];
+      assert.ok(raw, output);
+      let value = JSON.parse(raw);
+      while (typeof value === "string") {
+        try {
+          value = JSON.parse(value);
+        } catch {
+          break;
+        }
+      }
+      return value;
+    }
+
+    try {
+      const artifact = path.join(temp, "scheme.html");
+      await writeFile(artifact, SCHEME_ARTIFACT_HTML);
+      const output = run(process.execPath, ["bin/lavish-axi.js", artifact, "--no-open"], lavishEnv);
+      const url = output.match(/url:\s*"([^"]+)"/)?.[1];
+      assert.ok(url, output);
+
+      browser("open", url);
+      browser("wait", "frame-dark=");
+      const snapshot = browser("snapshot");
+      const probe = snapshot.match(/frame-dark=(true|false) frame-canvas=(rgba?\([^)]*\))/);
+      assert.ok(probe, snapshot);
+
+      const host = evaluate(`() => JSON.stringify({
+        dark: matchMedia("(prefers-color-scheme: dark)").matches,
+        chromeScheme: getComputedStyle(document.body).colorScheme,
+        frameBackground: getComputedStyle(document.getElementById("artifact")).backgroundColor.replace(/\\s+/g, ""),
+      })`);
+      assert.equal(probe[1], String(host.dark), "the artifact sees the host's system preference");
+      assert.equal(host.chromeScheme, "dark", "the editor chrome stays dark");
+      assert.equal(host.frameBackground, probe[2], "the frame paints the artifact's own Canvas color");
+    } finally {
+      run(process.execPath, ["bin/lavish-axi.js", "stop", "--port", String(port)], lavishEnv, 15_000);
+      run("chrome-devtools-axi", ["stop"], chromeEnv);
+      await rm(temp, { recursive: true, force: true, maxRetries: 10 });
+    }
+  },
+);
