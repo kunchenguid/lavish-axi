@@ -903,6 +903,7 @@ test("open output keeps the user URL in session data and next_step focused on po
   assert.match(output.next_step, /Do not pass --timeout-ms/);
   assert.match(output.next_step, /If the user ends the session, stop polling and do not reopen it/);
   assert.match(output.next_step, /--reopen/);
+  assert.doesNotMatch(output.next_step, /revision_marking/);
 });
 
 test("open output gives Codex the shared wake-path contract plus an attached-turn warning", () => {
@@ -1934,6 +1935,15 @@ test("feedback next step is Codex-aware when requested", () => {
   assert.match(output.next_step, /keep the poll attached to the active turn/);
 });
 
+test("feedback points to the optional revision guidance when applying changes", () => {
+  const output = createPollOutput({
+    file: "/tmp/report.html",
+    response: { status: "feedback", prompts: [{ tag: "message", prompt: "Rename the heading" }] },
+  });
+
+  assert.match(output.next_step, /`revision_marking` in `lavish-axi design`/);
+});
+
 test("detected layout warnings never appear in poll output", () => {
   const output = createPollOutput({
     file: "/tmp/report.html",
@@ -1998,6 +2008,7 @@ test("a fatal artifact failure is the only thing that reaches the agent without 
   assert.match(output.next_step, /1 fatal artifact failure detected/);
   assert.match(output.next_step, /the review surface could not be used/);
   assert.match(output.next_step, /artifact-asset-unavailable/);
+  assert.doesNotMatch(output.next_step, /revision_marking/);
 });
 
 test("whiteboard feedback tells agents to read the summary, inspect files when needed, and update the Mermaid source", () => {
@@ -2141,6 +2152,7 @@ test("the final feedback batch before a user end flags session_ended and skips t
   assert.match(output.next_step, /Stop polling \/tmp\/report\.html and do not reopen it/);
   assert.match(output.next_step, /lavish-axi \/tmp\/report\.html --reopen/);
   assert.doesNotMatch(output.next_step, /reload or re-open/);
+  assert.doesNotMatch(output.next_step, /revision_marking/);
 });
 
 test("the final feedback batch before an agent end preserves ended_by and allows plain reopen", () => {
