@@ -664,9 +664,11 @@ test("theme-aware Mermaid snippet serializes rapid theme-change renders", async 
       observedThemeTargets.push(target);
     }
   }
+  const diagramDefaults = [];
   const mermaid = {
-    initialize({ theme }) {
+    initialize({ theme, flowchart, themeVariables }) {
       initializedThemes.push(theme);
+      diagramDefaults.push({ flowchart, themeVariables });
     },
     run() {
       renderedSources.push(diagram.innerHTML);
@@ -699,6 +701,7 @@ test("theme-aware Mermaid snippet serializes rapid theme-change renders", async 
     TestMutationObserver,
     (element) => ({
       backgroundColor: element === document.body ? bodyColor : rootColor,
+      fontFamily: element === document.body ? "Georgia, serif" : "sans-serif",
       colorScheme: element === document.documentElement ? rootColorScheme : "normal",
     }),
     { error: (...args) => loggedRenderErrors.push(args) },
@@ -753,6 +756,11 @@ test("theme-aware Mermaid snippet serializes rapid theme-change renders", async 
   transitionListener.callback({ propertyName: "background-color" });
   await Promise.resolve();
   await Promise.resolve();
+  for (const defaults of diagramDefaults) {
+    assert.equal(defaults.flowchart?.curve, "linear");
+    assert.equal(defaults.themeVariables?.fontFamily, "Georgia, serif");
+    assert.equal(defaults.themeVariables?.fontSize, "14px");
+  }
   assert.deepEqual(loggedRenderErrors, [["Mermaid diagram render failed:", renderError]]);
 
   changeListener.callback();

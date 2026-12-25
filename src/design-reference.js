@@ -81,7 +81,13 @@ export const MERMAID_CDN_SNIPPET = `<script type="module">
         queued = false;
         const theme = pageIsDark() ? "dark" : "default";
         if (theme === applied) continue;
-        mermaid.initialize({ startOnLoad: false, theme, securityLevel: "strict" });
+        mermaid.initialize({
+          startOnLoad: false,
+          theme,
+          securityLevel: "strict",
+          flowchart: { curve: "linear" },
+          themeVariables: { fontFamily: getComputedStyle(document.body).fontFamily, fontSize: "14px" },
+        });
         for (const { el, src } of diagrams) {
           el.removeAttribute("data-processed");
           el.innerHTML = src;
