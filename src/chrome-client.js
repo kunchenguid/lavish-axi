@@ -1356,6 +1356,7 @@ function applySheetState() {
   panelToggle.setAttribute("aria-expanded", open ? "true" : "false");
   panelToggle.setAttribute("aria-label", open ? "Hide conversation" : "Show conversation");
   renderSheetSummary();
+  syncVisualViewport();
 }
 
 // What the closed dock says. One line, most actionable state first: work the user has queued,
@@ -1406,10 +1407,30 @@ function syncVisualViewport() {
   if (!root || !root.style || typeof root.style.setProperty !== "function") return;
   const viewport = window.visualViewport;
   const height = viewport ? viewport.height : window.innerHeight;
-  const top = viewport ? viewport.offsetTop : 0;
-  if (!(height > 0)) return;
+  const y = viewport?.offsetTop ?? 0;
+  if (!Number.isFinite(height) || height < 0) return;
   root.style.setProperty("--vv-height", Math.round(height) + "px");
-  root.style.setProperty("--vv-top", Math.round(Math.max(0, top || 0)) + "px");
+  root.style.setProperty("--vv-top", Math.round(Math.max(0, y)) + "px");
+
+  const visibleBottom = y + height;
+  const normalZoom = (viewport?.scale ?? 1) === 1;
+  const wideTouch = !isMobileSheet() && window.matchMedia?.("(any-pointer: coarse)").matches;
+  root.style.setProperty("--wide-touch-height", normalZoom ? Math.ceil(Math.max(height, visibleBottom)) + "px" : "");
+  const rect = frame.getBoundingClientRect();
+  const x = viewport?.offsetLeft ?? 0;
+  const left = Math.max(x, rect.left);
+  const visibleTop = Math.max(y, rect.top);
+  const right = Math.min(rect.right, x + (viewport?.width ?? window.innerWidth));
+  const dock = isMobileSheet() ? panel.getBoundingClientRect().top : rect.bottom;
+  const bottom = Math.min(rect.bottom, visibleBottom, dock);
+  postToFrame({
+    type: "lavish:annotationViewport",
+    left: left - rect.left,
+    top: visibleTop - rect.top,
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - visibleTop),
+    ...(wideTouch ? { wideTouchFrameHeight: frame.clientHeight } : {}),
+  });
 }
 
 function sheetDragOffset(event) {
@@ -1420,6 +1441,7 @@ function clearSheetDrag() {
   sheetDrag = null;
   panel.classList.remove("is-dragging");
   panel.style.transform = "";
+  syncVisualViewport();
 }
 
 function finishSheetDrag(event) {
@@ -1458,6 +1480,7 @@ panelHead.addEventListener("pointermove", (event) => {
   panel.style.transform = sheetOpen
     ? "translateY(" + Math.max(0, offset) + "px)"
     : "translateY(calc(100% - var(--dock-h) - env(safe-area-inset-bottom, 0px) + " + Math.min(0, offset) + "px))";
+  syncVisualViewport();
 });
 panelHead.addEventListener("pointerup", finishSheetDrag);
 panelHead.addEventListener("pointercancel", (event) => {
@@ -1487,6 +1510,12 @@ if (window.visualViewport && typeof window.visualViewport.addEventListener === "
   window.visualViewport.addEventListener("scroll", syncVisualViewport);
 }
 window.addEventListener("resize", syncVisualViewport);
+window.addEventListener("orientationchange", syncVisualViewport);
+for (const type of /** @type {const} */ (["transitionend", "transitioncancel"])) {
+  panel.addEventListener(type, (event) => {
+    if (event.target === panel && event.propertyName === "transform") syncVisualViewport();
+  });
+}
 syncVisualViewport();
 
 // ---- Desktop conversation panel collapse ----
@@ -1537,6 +1566,7 @@ function applyPanelCollapsed() {
   if (collapsed && activeElement && panel.contains(activeElement)) sidebarToggle.focus();
   sidebarToggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
   renderSidebarToggle();
+  syncVisualViewport();
 }
 
 // While collapsed the toggle stands in for the panel: it counts queued notes (the thing still to
@@ -4787,6 +4817,7 @@ document.addEventListener(
   true,
 );
 frame.addEventListener("load", () => {
+  syncVisualViewport();
   if (artifactSpokeToken !== artifactLoadToken) armArtifactAvailabilityProbe(artifactLoadToken);
   postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
   // Replay the pre-reload scroll position so hot reloads don't jump the artifact to the top.

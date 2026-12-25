@@ -622,6 +622,36 @@ function pressEscape(textarea) {
   listener.handler({ key: "Escape", preventDefault() {} });
 }
 
+for (const { shortcut, modifiers, queues, sends } of [
+  { shortcut: "Enter", modifiers: {}, queues: true, sends: false },
+  { shortcut: "Shift+Enter", modifiers: { shiftKey: true }, queues: false, sends: false },
+  { shortcut: "Ctrl+Enter", modifiers: { ctrlKey: true }, queues: true, sends: true },
+  { shortcut: "Cmd+Enter", modifiers: { metaKey: true }, queues: true, sends: true },
+]) {
+  test(`annotation keyboard action for ${shortcut} preserves native input or queues before sending`, () => {
+    const sdk = bootSdk();
+    sdk.click(appendTo(sdk.body, cell("p", "Just prose")));
+    const textarea = sdk.card().querySelector("textarea");
+    textarea.value = "Keep this note";
+    const listener = textarea.listeners.find((entry) => entry.type === "keydown");
+    let prevented = false;
+    listener.handler({ key: "Enter", ...modifiers, preventDefault: () => (prevented = true) });
+
+    const messages = sdk.posted.filter(
+      ({ type }) => type === "lavish:queuePrompt" || type === "lavish:sendQueuedPrompts",
+    );
+    const expected = queues ? ["lavish:queuePrompt"] : [];
+    if (sends) expected.push("lavish:sendQueuedPrompts");
+    assert.deepEqual(
+      messages.map(({ type }) => type),
+      expected,
+    );
+    assert.equal(prevented, queues);
+    if (queues) assert.equal(messages[0].prompt.prompt, "Keep this note");
+    else assert.equal(sdk.card().querySelector("textarea").value, "Keep this note");
+  });
+}
+
 test("Escape closes an annotation card with no text and no attachment", () => {
   const sdk = bootSdk();
   const paragraph = appendTo(sdk.body, cell("p", "Just prose"));

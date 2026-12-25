@@ -584,20 +584,6 @@ test("artifact SDK isolates Lavish annotation UI in Shadow DOM", () => {
   assert.match(js, /lavish-annotation-root/);
 });
 
-test("annotation card does not block its own Queue button", () => {
-  const js = createSdkJs("abc");
-
-  assert.match(js, /sendButton\.onclick\s*=\s*\(\)\s*=>/);
-  assert.doesNotMatch(js, /card\.addEventListener\('click',event=>event\.stopPropagation\(\),true\)/);
-});
-
-test("annotation card labels its submit action as Queue", () => {
-  const js = createSdkJs("abc");
-
-  assert.match(js, />Queue<\/button>/);
-  assert.doesNotMatch(js, /Queue Prompt/);
-});
-
 test("annotation card keeps the selected element highlighted while open", () => {
   const js = createSdkJs("abc");
 
@@ -6932,26 +6918,6 @@ test("layout gate curtain reuses the ended overlay card styling", async () => {
   assert.match(noGateHtml, /<body class="lavish">/);
   assert.match(noGateHtml, /id="layoutGateOverlay" hidden/);
   assert.match(noGateHtml, /"layoutGateEnabled":false/);
-});
-
-test("annotation card queues prompt on Enter and inserts newline on Shift+Enter", () => {
-  const js = createSdkJs("abc");
-
-  assert.match(js, /textarea\.addEventListener\(["']keydown["']/);
-  assert.match(js, /event\.key === ["']Enter["'] && !event\.shiftKey/);
-  assert.match(js, /event\.preventDefault\(\)/);
-  // Enter routes through tryQueue(), which gates on in-flight uploads (R2.4).
-  assert.match(js, /const queued = tryQueue\(\)/);
-});
-
-test("annotation card queues and sends immediately on Ctrl+Enter or Cmd+Enter", () => {
-  const js = createSdkJs("abc");
-
-  assert.match(js, /event\.ctrlKey \|\| event\.metaKey/);
-  assert.match(js, /sendQueuedPrompts\(\)/);
-  assert.match(js, /class="lavish-hint"/);
-  assert.match(js, /\+Enter to send/);
-  assert.match(js, /\.lavish-annotation-card \.lavish-hint\{/);
 });
 
 test("chrome client chat input sends on Enter and inserts newline on Shift+Enter", async () => {

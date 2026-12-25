@@ -2157,9 +2157,46 @@ export function createArtifactSdk(
   // ---------------------------------------------------------------------------
 
   let activeCardContext = null;
+  let annotationPointer = "";
+  let annotationViewport = null;
+  let wideTouchScroll = null;
+  let positionActiveCard = null;
   let reviewStateTimer = 0;
   let draftRestoreTimer = 0;
   const REVIEW_DRAFT_ANCHOR_SETTLE_MS = 1500;
+
+  function syncWideTouchFooter(frameHeight) {
+    if (frameHeight === undefined) {
+      wideTouchScroll = null;
+      return;
+    }
+    const scroller = document.scrollingElement;
+    if (!scroller || frameHeight !== window.innerHeight) return;
+    const bottom = Math.max(0, scroller.scrollHeight - frameHeight);
+    let top = scroller.scrollTop;
+    let atBottom = bottom > 0 && Math.abs(top - bottom) < 1;
+    const previous = wideTouchScroll;
+    if (previous && Math.abs(top - Math.min(previous.top, bottom)) < 1) {
+      // Reaching the bottom by a resize clamp keeps the prior intent. In a frame that fits
+      // the whole document, the clamp puts both a reader at the start and one at the end at zero.
+      const retainedBottom = Math.max(0, scroller.scrollHeight - Math.max(previous.frameHeight, frameHeight));
+      atBottom = previous.atBottom && Math.abs(top - retainedBottom) < 1;
+      if (atBottom && frameHeight < previous.frameHeight && top < bottom) {
+        window.scrollTo({ top: bottom, behavior: "instant" });
+        top = scroller.scrollTop;
+      }
+    }
+    wideTouchScroll = { frameHeight, top, atBottom };
+  }
+
+  window.addEventListener(
+    "scroll",
+    () => {
+      // Sample user scrolls at the current height. A resize clamp belongs to the viewport update.
+      if (wideTouchScroll) syncWideTouchFooter(wideTouchScroll.frameHeight);
+    },
+    { passive: true },
+  );
 
   // A card the user opened ends the pending late restore for good, not just for the instant the
   // settle timer happens to fire: closing that card reports `card: null`, which retires the stored
@@ -2307,6 +2344,37 @@ export function createArtifactSdk(
     }
     const style = document.createElement("style");
     style.textContent = `:host{all:initial;position:fixed;z-index:2147483647;left:0;top:0;color-scheme:dark;--ink-900:#0f1115;--ink-800:#11141a;--ink-700:#171a21;--ink-600:#1c212b;--steel-700:#2a2f3a;--steel-600:#303745;--steel-500:#3c4557;--steel-400:#8c96aa;--steel-300:#aeb6c6;--steel-200:#b9c0cf;--steel-100:#d8deea;--cream-50:#fffbf3;--cream-100:#f7f3ea;--cream-200:#e8e1cf;--brass-500:#f4c95d;--brass-400:#ffd877;--brass-ink:#17130a;--bg:var(--ink-900);--bg-panel:var(--ink-800);--bg-elevated:var(--ink-600);--fg:var(--cream-100);--fg-faint:var(--steel-300);--border:var(--steel-600);--accent:#f4c95d;--accent-hover:#ffd877;--font-sans:Geist,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;--font-mono:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--radius-md:10px;--radius-xl:14px;--shadow-floating:0 20px 70px rgba(0,0,0,.35);font-family:var(--font-sans)}*{box-sizing:border-box}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.lavish-text-highlight{position:fixed;pointer-events:none;background:rgba(244,201,93,.28);border-radius:2px;box-shadow:0 0 0 1px rgba(244,201,93,.45)}.lavish-annotation-card{position:fixed;width:min(320px,calc(100vw - 24px));padding:12px;border-radius:var(--radius-xl);background:var(--bg-panel);color:var(--fg);border:1px solid var(--accent);box-shadow:var(--shadow-floating);font:14px/1.4 var(--font-sans)}.lavish-heading{font-weight:700;margin-bottom:6px}.lavish-annotation-card textarea{width:100%;min-height:86px;resize:vertical;border-radius:var(--radius-md);border:1px solid var(--border);background:var(--bg);color:var(--fg);padding:9px;font:inherit;font-family:var(--font-sans)}.lavish-annotation-card textarea::placeholder{color:var(--fg-faint)}.lavish-annotation-card .lavish-hint{margin-top:6px;font-size:11px;color:var(--fg-faint)}.lavish-annotation-card .lavish-hint-alert{color:#ff9d7a;font-weight:700}.lavish-annotation-card .lavish-row{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}.lavish-annotation-card button{border:0;border-radius:var(--radius-md);padding:8px 10px;font-family:var(--font-sans);font-size:13px;font-weight:700;cursor:pointer}.lavish-annotation-card button:active{opacity:.85}.lavish-annotation-card .lavish-send{background:var(--accent);color:var(--brass-ink)}.lavish-annotation-card .lavish-send:hover{background:var(--accent-hover)}.lavish-annotation-card .lavish-cancel{background:var(--steel-700);color:var(--fg)}.lavish-annotation-card.is-dropping{outline:2px dashed var(--accent);outline-offset:3px}.lavish-attachments{display:flex;flex-direction:column;gap:6px;margin-top:8px;max-height:176px;overflow-y:auto}.lavish-attachment-chip{display:flex;align-items:center;gap:8px;padding:6px;border-radius:var(--radius-md);background:var(--bg);border:1px solid var(--border)}.lavish-attachment-chip.is-error{border-color:#e0623d}.lavish-attachment-thumb{width:32px;height:32px;border-radius:6px;object-fit:cover;background:var(--ink-700);flex:0 0 auto}.lavish-attachment-thumb-empty{display:inline-block}.lavish-attachment-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1 1 auto}.lavish-attachment-name{font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lavish-attachment-status{font-size:11px;color:var(--fg-faint)}.lavish-attachment-status-error{color:#ff9d7a}.lavish-attachment-retry{flex:0 0 auto;padding:4px 8px;font-size:11px;font-weight:700;border-radius:8px;background:var(--steel-700);color:var(--fg);cursor:pointer;border:0}.lavish-attachment-remove{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0!important;border-radius:50%;background:transparent;color:rgba(255,255,255,.85);cursor:pointer;border:0}.lavish-attachment-remove:hover{background:rgba(255,255,255,.14);color:#fff}.lavish-attach-row{margin-top:8px}.lavish-attach{display:inline-flex;align-items:center;gap:6px;padding:6px 9px!important;background:var(--steel-700)!important;color:var(--fg)!important;font-size:12px!important}.lavish-attach:hover{background:var(--steel-600)!important}.lavish-reveal-marker{position:fixed;pointer-events:none;border:2px solid var(--accent);border-radius:4px;box-shadow:0 0 0 4px rgba(244,201,93,.22);animation:lavish-reveal-pulse 2.4s var(--ease,ease-out) forwards}@keyframes lavish-reveal-pulse{0%{opacity:0}12%{opacity:1}70%{opacity:1}100%{opacity:0}}`;
+    style.textContent += `
+      .lavish-annotation-card.is-touch{display:flex;flex-direction:column;overflow:auto}
+      .is-touch textarea{font-size:16px;resize:none;flex:none}
+      .is-touch button{min-width:44px;min-height:44px}
+      .is-touch .lavish-attachments[hidden]{display:none}
+      .is-touch .lavish-attachment-chip{flex:none}
+      .is-touch .lavish-heading{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}
+      .lavish-annotation-card.is-compact{display:grid;grid-template-columns:1fr auto;grid-template-rows:repeat(5,auto);padding:8px}
+      .is-compact .lavish-heading{grid-column:1/-1;line-height:18px;font-size:13px;margin:0 0 5px}
+      .is-compact textarea{grid-area:2/1/3/-1;min-width:0;min-height:0;height:clamp(44px,calc(var(--usable-height) - 112px),68px);padding:7px}
+      .is-compact .lavish-attachments{grid-area:3/1/4/-1;min-width:0;max-height:none;overflow:visible;margin:2px 0 0}
+      .is-compact .lavish-hint:not(.lavish-hint-alert){display:none}
+      .is-compact .lavish-hint-alert{grid-area:4/1/5/-1;margin:0;overflow-wrap:anywhere}
+      .is-compact .lavish-attach-row,.is-compact .lavish-row{display:flex;grid-row:5;margin-top:6px}
+      .is-compact.is-narrow .lavish-attach span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+      .is-compact.is-narrow .lavish-attach{justify-content:center}
+      .is-compact.is-narrow .lavish-row{gap:4px}
+      .is-compact.is-narrow .lavish-row button{padding-inline:4px}
+      .is-compact.is-narrow .lavish-attachment-chip{gap:4px;padding:4px}
+      .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert){padding:4px}
+      .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert) .lavish-heading{display:none}
+      .is-compact:has(.lavish-attachments:not([hidden]),.lavish-hint-alert) textarea{height:44px}
+      .lavish-annotation-card.is-short{padding:4px}
+      .is-short .lavish-heading{display:none}
+      .lavish-annotation-card.is-toolbar{grid-template-columns:minmax(0,1fr) 44px auto;grid-template-rows:auto auto 44px;column-gap:4px;padding:6px}
+      .is-toolbar .lavish-attachments{grid-area:1/1/2/-1;margin:0}
+      .is-toolbar .lavish-hint-alert{grid-area:2/1/3/-1}
+      .is-toolbar textarea{grid-area:3/1;height:44px;padding:10px 6px}
+      .is-toolbar .lavish-attach-row,.is-toolbar .lavish-row{grid-row:3;margin:0}
+      .is-toolbar .lavish-attach{width:44px}
+    `;
     shadow.appendChild(style);
     return shadow;
   }
@@ -2314,6 +2382,7 @@ export function createArtifactSdk(
   function closeCard() {
     const hadCard = activeCardContext !== null;
     activeCardContext = null;
+    positionActiveCard = null;
     if (activeAttachments) {
       activeAttachments.destroy();
       activeAttachments = null;
@@ -2395,24 +2464,51 @@ export function createArtifactSdk(
       '<input class="lavish-attach-input" type="file" accept="' +
       ATTACHMENT_IMAGE_TYPES.accept +
       '" multiple hidden></div>' +
-      '<div class="lavish-hint">Enter to queue &middot; ' +
+      '<div class="lavish-hint" id="lavish-hint">Enter to queue &middot; ' +
       sendNowHint +
       "+Enter to send &middot; paste or drop an image" +
       '</div><div class="lavish-row"><button class="lavish-cancel" type="button">Cancel</button><button class="lavish-send" type="button">Queue</button></div>';
     root.appendChild(card);
 
-    // Clamp the card fully inside the viewport. Called again whenever its height
-    // changes (attachment chip rows are added/removed) so a grown card never pushes
-    // its Queue/Cancel buttons off the bottom of the frame (W3). The anchor `rect` is
-    // captured once; only the card's own measured size varies between calls.
+    let touch = annotationPointer ? annotationPointer === "touch" : window.matchMedia?.("(pointer: coarse)").matches;
+    // Reposition after attachment rows change height. Keep the original node on
+    // resize so the editor retains focus, selection, and pending uploads.
     function positionCard() {
+      if (touch) {
+        const view = annotationViewport ?? { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+        const compact = view.height <= 360;
+        const short = view.height <= 200;
+        card.classList.add("is-touch");
+        card.classList.toggle("is-compact", compact);
+        card.classList.toggle("is-short", short);
+        card.classList.toggle("is-toolbar", short);
+        card.classList.toggle("is-narrow", short || view.width < 340);
+        let width = Math.max(1, Math.min(short ? 880 : compact ? 440 : 320, view.width - 16));
+        card.style.width = width + "px";
+        card.style.maxHeight = Math.max(1, view.height - 12) + "px";
+        card.style.setProperty("--usable-height", view.height + "px");
+        const toolbar = short && textarea.offsetWidth >= 44;
+        if (short && !toolbar) {
+          card.classList.remove("is-toolbar");
+          width = Math.min(width, 440);
+          card.style.width = width + "px";
+        }
+        const hint = toolbar ? "Comment…" : placeholder;
+        if (textarea.placeholder !== hint) textarea.placeholder = hint;
+        if (compact) textarea.setAttribute("aria-describedby", "lavish-hint");
+        else textarea.removeAttribute("aria-describedby");
+        card.style.clipPath = view.width > 0 && view.height > 0 ? "" : "inset(50%)";
+        const bottom = view.top + view.height - card.offsetHeight - 6;
+        const x = Math.min(Math.max(view.left + 8, rect.left), view.left + view.width - width - 8);
+        card.style.left = (compact ? view.left + (view.width - width) / 2 : x) + "px";
+        card.style.top = (compact ? bottom : Math.min(Math.max(view.top + 6, rect.bottom + 8), bottom)) + "px";
+        return;
+      }
       const left = Math.min(Math.max(12, rect.left), window.innerWidth - card.offsetWidth - 12);
       const top = Math.min(Math.max(12, rect.bottom + 8), window.innerHeight - card.offsetHeight - 12);
       card.style.left = left + "px";
       card.style.top = top + "px";
     }
-    positionCard();
-
     const textarea = /** @type {HTMLTextAreaElement | null} */ (card.querySelector("textarea"));
     const cancelButton = /** @type {HTMLButtonElement | null} */ (card.querySelector(".lavish-cancel"));
     const sendButton = /** @type {HTMLButtonElement | null} */ (card.querySelector(".lavish-send"));
@@ -2421,6 +2517,16 @@ export function createArtifactSdk(
     const attachInput = /** @type {HTMLInputElement | null} */ (card.querySelector(".lavish-attach-input"));
     const attachNotice = /** @type {HTMLDivElement | null} */ (card.querySelector(".lavish-hint"));
     if (!textarea || !cancelButton || !sendButton || !attachmentsList || !attachButton || !attachInput) return;
+    if (touch) positionActiveCard = positionCard;
+    positionCard();
+    textarea.addEventListener("pointerdown", (event) => {
+      if (touch || event.pointerType !== "touch") return;
+      touch = true;
+      positionActiveCard = positionCard;
+      window.requestAnimationFrame(() => {
+        if (positionActiveCard === positionCard) positionCard();
+      });
+    });
 
     // The card has one notice line, shared by the neutral keyboard hint and by
     // attachment problems (the count cap, a stalled upload, a failed one). A rejected
@@ -2576,6 +2682,14 @@ export function createArtifactSdk(
     // without the source check the artifact could post to itself and drive the SDK.
     if (event.source !== parent) return;
     const msg = event.data || {};
+    if (msg.type === "lavish:annotationViewport") {
+      const { left, top, width, height } = msg;
+      if (![left, top, width, height].every(Number.isFinite) || width < 0 || height < 0) return;
+      annotationViewport = { left, top, width, height };
+      syncWideTouchFooter(msg.wideTouchFrameHeight);
+      positionActiveCard?.();
+      return;
+    }
     if (msg.type === "lavish:setAnnotationMode") setAnnotationMode(msg.enabled);
     if (msg.type === "lavish:attachmentResult") {
       if (!isTrustedAttachmentResult(event, { parentWindow: parent, nonce: ATTACHMENT_NONCE })) return;
@@ -2671,6 +2785,14 @@ export function createArtifactSdk(
       });
     },
     { passive: true },
+  );
+
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (event.isPrimary && !isLavishUi(event.target)) annotationPointer = event.pointerType;
+    },
+    true,
   );
 
   document.addEventListener(
