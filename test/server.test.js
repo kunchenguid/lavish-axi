@@ -93,8 +93,8 @@ function chromeSessionData(html) {
   return JSON.parse(match[1]);
 }
 
-async function startPresenceStream(base, key) {
-  const stream = await startEventStream(base, key, "agent-presence");
+async function startPresenceStream(base, key, earlierKeys = []) {
+  const stream = await startEventStream(base, key, "agent-presence", earlierKeys);
 
   return {
     async next() {
@@ -104,8 +104,9 @@ async function startPresenceStream(base, key) {
   };
 }
 
-async function startEventStream(base, key, eventName) {
-  const socket = new WebSocket(`${base.replace(/^http/, "ws")}/events/${key}`, { origin: base });
+async function startEventStream(base, key, eventName, earlierKeys = []) {
+  const query = earlierKeys.length ? `?earlier=${earlierKeys.join(",")}` : "";
+  const socket = new WebSocket(`${base.replace(/^http/, "ws")}/events/${key}${query}`, { origin: base });
   const messages = on(socket, "message");
   await once(socket, "open");
 
@@ -5418,6 +5419,81 @@ test("closing the last review WebSocket releases an active poll without ending t
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function startTwoReviews() {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    browserDisconnectGraceMs: 400,
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const open = async (name) => {
+    const file = path.join(dir, name);
+    await writeFile(file, "<!doctype html><html><body></body></html>");
+    const { key } = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file }),
+    }).then((response) => response.json());
+    return { file, key };
+  };
+  return {
+    base,
+    first: await open("first.html"),
+    second: await open("second.html"),
+    poll: ({ file }) =>
+      fetch(`${base}/api/poll?file=${encodeURIComponent(file)}`, { signal: AbortSignal.timeout(5000) }).then(
+        (response) => response.json(),
+      ),
+    async close() {
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("a review tab that moves to another review keeps the first review's poll until the tab closes", async () => {
+  const { base, first, second, poll, close } = await startTwoReviews();
+  try {
+    const onFirst = await startPresenceStream(base, first.key);
+    assert.equal(await onFirst.next(), "waiting");
+    let firstPollSettled = false;
+    const firstPoll = poll(first).finally(() => {
+      firstPollSettled = true;
+    });
+    assert.equal(await onFirst.next(), "listening");
+
+    await onFirst.close();
+    const onSecond = await startPresenceStream(base, second.key, [first.key]);
+    assert.equal(await onSecond.next(), "waiting");
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.equal(firstPollSettled, false, "the tab is still reviewing, so the first review must keep its listener");
+
+    await onSecond.close();
+    assert.deepEqual(await firstPoll, { status: "browser_disconnected" });
+  } finally {
+    await close();
+  }
+});
+
+test("closing a review tab releases its poll while a separate tab shows another review", async () => {
+  const { base, first, second, poll, close } = await startTwoReviews();
+  try {
+    const onFirst = await startPresenceStream(base, first.key);
+    const onSecond = await startPresenceStream(base, second.key);
+    assert.equal(await onFirst.next(), "waiting");
+    const firstPoll = poll(first);
+    assert.equal(await onFirst.next(), "listening");
+
+    await onFirst.close();
+    assert.deepEqual(await firstPoll, { status: "browser_disconnected" });
+    await onSecond.close();
+  } finally {
+    await close();
   }
 });
 
