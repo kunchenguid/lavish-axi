@@ -416,8 +416,8 @@ export async function serve({
   events.on("ended", (key, endedBy) => broadcastLiveEvent("ended", key, { ended_by: endedBy || null }));
 
   function hasLiveEventClient(key) {
-    for (const clientKey of liveEventClients.values()) {
-      if (clientKey === key) return true;
+    for (const client of liveEventClients.keys()) {
+      if (client.reviews.has(key)) return true;
     }
     return false;
   }
@@ -445,8 +445,10 @@ export async function serve({
   }
 
   function attachLiveEventClient(client, key, onClose) {
-    clearBrowserDisconnectTimer(key);
-    browserDisconnectPending.delete(key);
+    for (const review of client.reviews) {
+      clearBrowserDisconnectTimer(review);
+      browserDisconnectPending.delete(review);
+    }
     liveEventClients.set(client, key);
     refreshIdleTimer();
     let cleanedUp = false;
@@ -454,7 +456,7 @@ export async function serve({
       if (cleanedUp) return;
       cleanedUp = true;
       liveEventClients.delete(client);
-      scheduleBrowserDisconnect(key);
+      for (const review of client.reviews) scheduleBrowserDisconnect(review);
       refreshIdleTimer();
     };
     onClose(cleanup);
@@ -2033,8 +2035,11 @@ export async function serve({
 
   function handleEventUpgrade(req, socket, head) {
     let pathname;
+    let earlier;
     try {
-      pathname = new URL(String(req.url || ""), "http://lavish.local").pathname;
+      const url = new URL(String(req.url || ""), "http://lavish.local");
+      pathname = url.pathname;
+      earlier = url.searchParams.get("earlier") || "";
     } catch {
       rejectEventUpgrade(socket, 400, "Bad Request");
       return;
@@ -2067,6 +2072,9 @@ export async function serve({
     }
     eventWebSocketServer.handleUpgrade(req, socket, head, (webSocket) => {
       const client = {
+        // A tab that moved here from another review has not closed that one: its poll stays held
+        // until this tab goes too.
+        reviews: new Set([key, ...earlier.split(",").filter(Boolean)]),
         sendEvent(type, data) {
           if (webSocket.readyState === WebSocket.OPEN) webSocket.send(JSON.stringify({ type, data }));
         },

@@ -4804,9 +4804,24 @@ initializeLayoutGate();
 // WebSockets leave the browser's HTTP connection pool free for sends and artifact loads.
 const events = new Map();
 let eventReconnectDelayMs = 500;
+const TAB_REVIEWS_STORAGE_KEY = "lavish-axi:tab-reviews";
+const MAX_TAB_REVIEWS = 50;
+
+// The other reviews this tab has shown, most recent last. The server keeps their polls held while
+// the tab stays on any review, because moving between reviews is not closing them. Read on every
+// connect: a page restored by Back reconnects after the tab has shown others.
+function otherTabReviews() {
+  const stored = loadJsonState(TAB_REVIEWS_STORAGE_KEY, []);
+  const others = (Array.isArray(stored) ? stored : []).filter((review) => review !== key).slice(1 - MAX_TAB_REVIEWS);
+  saveJsonState(TAB_REVIEWS_STORAGE_KEY, [...others, key]);
+  return others;
+}
+
 function connectLiveEvents() {
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  const socket = new WebSocket(protocol + "//" + location.host + "/events/" + encodeURIComponent(key));
+  const others = otherTabReviews();
+  const query = others.length ? "?earlier=" + others.map(encodeURIComponent).join(",") : "";
+  const socket = new WebSocket(protocol + "//" + location.host + "/events/" + encodeURIComponent(key) + query);
   socket.addEventListener("open", () => {
     eventReconnectDelayMs = 500;
     liveEventFailures = 0;
