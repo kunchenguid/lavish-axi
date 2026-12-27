@@ -717,6 +717,25 @@ test("chrome client carries live events over a WebSocket outside the HTTP connec
   assert.equal(chrome.element("presenceBanner").hidden, true);
 });
 
+test("a tab that moves between reviews names the ones it showed earlier when it connects", async () => {
+  const first = await createChromeHarness();
+  const open = (key) => createChromeHarness({ storage: first.storage, sessionData: { ...defaultSessionData, key } });
+
+  assert.equal((await open("def")).webSocket().url, "ws://lavish.test/events/def?earlier=abc");
+  assert.equal((await open("ghi")).webSocket().url, "ws://lavish.test/events/ghi?earlier=abc,def");
+  assert.equal((await open("abc")).webSocket().url, "ws://lavish.test/events/abc?earlier=def,ghi");
+});
+
+test("a review restored by Back reconnects naming the review the tab showed after it", async () => {
+  const first = await createChromeHarness();
+  await createChromeHarness({ storage: first.storage, sessionData: { ...defaultSessionData, key: "def" } });
+
+  first.webSocket().protocolListeners.get("close")();
+  first.runTimers(500);
+
+  assert.equal(first.webSocketAt(1).url, "ws://lavish.test/events/abc?earlier=def");
+});
+
 test("chrome reconnects its live WebSocket and syncs missed chat", async () => {
   const chrome = await createChromeHarness();
   const firstSocket = chrome.webSocket();

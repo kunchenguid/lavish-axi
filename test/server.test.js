@@ -93,8 +93,8 @@ function chromeSessionData(html) {
   return JSON.parse(match[1]);
 }
 
-async function startPresenceStream(base, key) {
-  const stream = await startEventStream(base, key, "agent-presence");
+async function startPresenceStream(base, key, earlierKeys = []) {
+  const stream = await startEventStream(base, key, "agent-presence", earlierKeys);
 
   return {
     async next() {
@@ -104,8 +104,9 @@ async function startPresenceStream(base, key) {
   };
 }
 
-async function startEventStream(base, key, eventName) {
-  const socket = new WebSocket(`${base.replace(/^http/, "ws")}/events/${key}`, { origin: base });
+async function startEventStream(base, key, eventName, earlierKeys = []) {
+  const query = earlierKeys.length ? `?earlier=${earlierKeys.join(",")}` : "";
+  const socket = new WebSocket(`${base.replace(/^http/, "ws")}/events/${key}${query}`, { origin: base });
   const messages = on(socket, "message");
   await once(socket, "open");
 
@@ -1443,7 +1444,6 @@ test("network reconciliation coalesces concurrent checks and briefly caches the 
 
 test("an inconclusive Tailscale check preserves the live identity until a real change", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-probe-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const running = { ipv4: "127.0.0.1", magicDnsName: "review.tailnet.ts.net" };
   let detected = running;
   const server = await serve({
@@ -1453,7 +1453,10 @@ test("an inconclusive Tailscale check preserves the live identity until a real c
     detectTailscale: async () => detected,
     idleTimeoutMs: null,
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const reconcile = async () => {
     t.mock.timers.tick(1001);
@@ -1474,7 +1477,6 @@ test("an inconclusive Tailscale check preserves the live identity until a real c
 
 test("an unknown startup probe adopts the first known Tailscale binding without replacing the server", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-startup-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const ipv4 = availableConcreteIpv4() || "127.0.0.1";
   const magicDnsName = "recovered.tailnet.ts.net";
   let detected;
@@ -1485,7 +1487,10 @@ test("an unknown startup probe adopts the first known Tailscale binding without 
     detectTailscale: async () => detected,
     idleTimeoutMs: null,
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${server.port}`;
   const before = await fetch(base + "/health").then((response) => response.json());
   assert.deepEqual(before.hosts, ["127.0.0.1"]);
@@ -1514,7 +1519,6 @@ test("an unknown startup probe adopts the first known Tailscale binding without 
 
 test("a late Tailscale bind failure stays pending and does not advertise an unreachable link", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-late-bind-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const network = { ipv4: "192.0.2.1", magicDnsName: "unreachable.tailnet.ts.net" };
   let detected;
   /** @type {string[]} */
@@ -1529,7 +1533,10 @@ test("a late Tailscale bind failure stays pending and does not advertise an unre
     debug: false,
     log: (line) => logged.push(line),
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   detected = network;
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const reconcile = async () => {
@@ -1558,7 +1565,6 @@ test("a late Tailscale bind failure stays pending and does not advertise an unre
 
 test("a failed Tailscale command restarts only when the bound address left this machine", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-failed-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const running = { ipv4: "127.0.0.1", magicDnsName: "review.tailnet.ts.net" };
   const withoutAddress = ["192.0.2.7", "::1"];
   /** @type {any} */
@@ -1572,7 +1578,10 @@ test("a failed Tailscale command restarts only when the bound address left this 
     localAddresses: () => localAddresses(),
     idleTimeoutMs: null,
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${server.port}`;
   const artifact = path.join(dir, "artifact.html");
   await writeFile(artifact, "<!doctype html><html><body></body></html>");
@@ -1625,7 +1634,6 @@ test("a failed Tailscale command never restarts a server without a bound automat
   const withoutAddress = ["192.0.2.7", "::1"];
   const reconcileAfterFailure = async (options, startup) => {
     const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-unbound-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
     /** @type {any} */
     let detected = startup;
     const server = await serve({
@@ -1638,7 +1646,10 @@ test("a failed Tailscale command never restarts a server without a bound automat
       bindRecoveryDelaysMs: [],
       ...options,
     });
-    t.after(() => server.close());
+    t.after(async () => {
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
     detected = TAILSCALE_COMMAND_FAILED;
     return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((response) => response.json());
   };
@@ -5418,6 +5429,81 @@ test("closing the last review WebSocket releases an active poll without ending t
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function startTwoReviews() {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    browserDisconnectGraceMs: 400,
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  const open = async (name) => {
+    const file = path.join(dir, name);
+    await writeFile(file, "<!doctype html><html><body></body></html>");
+    const { key } = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file }),
+    }).then((response) => response.json());
+    return { file, key };
+  };
+  return {
+    base,
+    first: await open("first.html"),
+    second: await open("second.html"),
+    poll: ({ file }) =>
+      fetch(`${base}/api/poll?file=${encodeURIComponent(file)}`, { signal: AbortSignal.timeout(5000) }).then(
+        (response) => response.json(),
+      ),
+    async close() {
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("a review tab that moves to another review keeps the first review's poll until the tab closes", async () => {
+  const { base, first, second, poll, close } = await startTwoReviews();
+  try {
+    const onFirst = await startPresenceStream(base, first.key);
+    assert.equal(await onFirst.next(), "waiting");
+    let firstPollSettled = false;
+    const firstPoll = poll(first).finally(() => {
+      firstPollSettled = true;
+    });
+    assert.equal(await onFirst.next(), "listening");
+
+    await onFirst.close();
+    const onSecond = await startPresenceStream(base, second.key, [first.key]);
+    assert.equal(await onSecond.next(), "waiting");
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    assert.equal(firstPollSettled, false, "the tab is still reviewing, so the first review must keep its listener");
+
+    await onSecond.close();
+    assert.deepEqual(await firstPoll, { status: "browser_disconnected" });
+  } finally {
+    await close();
+  }
+});
+
+test("closing a review tab releases its poll while a separate tab shows another review", async () => {
+  const { base, first, second, poll, close } = await startTwoReviews();
+  try {
+    const onFirst = await startPresenceStream(base, first.key);
+    const onSecond = await startPresenceStream(base, second.key);
+    assert.equal(await onFirst.next(), "waiting");
+    const firstPoll = poll(first);
+    assert.equal(await onFirst.next(), "listening");
+
+    await onFirst.close();
+    assert.deepEqual(await firstPoll, { status: "browser_disconnected" });
+    await onSecond.close();
+  } finally {
+    await close();
   }
 });
 
