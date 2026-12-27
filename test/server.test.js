@@ -1444,7 +1444,6 @@ test("network reconciliation coalesces concurrent checks and briefly caches the 
 
 test("an inconclusive Tailscale check preserves the live identity until a real change", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-probe-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const running = { ipv4: "127.0.0.1", magicDnsName: "review.tailnet.ts.net" };
   let detected = running;
   const server = await serve({
@@ -1454,7 +1453,10 @@ test("an inconclusive Tailscale check preserves the live identity until a real c
     detectTailscale: async () => detected,
     idleTimeoutMs: null,
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const reconcile = async () => {
     t.mock.timers.tick(1001);
@@ -1475,7 +1477,6 @@ test("an inconclusive Tailscale check preserves the live identity until a real c
 
 test("an unknown startup probe adopts the first known Tailscale binding without replacing the server", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-startup-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const ipv4 = availableConcreteIpv4() || "127.0.0.1";
   const magicDnsName = "recovered.tailnet.ts.net";
   let detected;
@@ -1486,7 +1487,10 @@ test("an unknown startup probe adopts the first known Tailscale binding without 
     detectTailscale: async () => detected,
     idleTimeoutMs: null,
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${server.port}`;
   const before = await fetch(base + "/health").then((response) => response.json());
   assert.deepEqual(before.hosts, ["127.0.0.1"]);
@@ -1515,7 +1519,6 @@ test("an unknown startup probe adopts the first known Tailscale binding without 
 
 test("a late Tailscale bind failure stays pending and does not advertise an unreachable link", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-late-bind-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const network = { ipv4: "192.0.2.1", magicDnsName: "unreachable.tailnet.ts.net" };
   let detected;
   /** @type {string[]} */
@@ -1530,7 +1533,10 @@ test("a late Tailscale bind failure stays pending and does not advertise an unre
     debug: false,
     log: (line) => logged.push(line),
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   detected = network;
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const reconcile = async () => {
@@ -1559,7 +1565,6 @@ test("a late Tailscale bind failure stays pending and does not advertise an unre
 
 test("a failed Tailscale command restarts only when the bound address left this machine", async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-failed-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const running = { ipv4: "127.0.0.1", magicDnsName: "review.tailnet.ts.net" };
   const withoutAddress = ["192.0.2.7", "::1"];
   /** @type {any} */
@@ -1573,7 +1578,10 @@ test("a failed Tailscale command restarts only when the bound address left this 
     localAddresses: () => localAddresses(),
     idleTimeoutMs: null,
   });
-  t.after(() => server.close());
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
   const base = `http://127.0.0.1:${server.port}`;
   const artifact = path.join(dir, "artifact.html");
   await writeFile(artifact, "<!doctype html><html><body></body></html>");
@@ -1626,7 +1634,6 @@ test("a failed Tailscale command never restarts a server without a bound automat
   const withoutAddress = ["192.0.2.7", "::1"];
   const reconcileAfterFailure = async (options, startup) => {
     const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-unbound-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
     /** @type {any} */
     let detected = startup;
     const server = await serve({
@@ -1639,7 +1646,10 @@ test("a failed Tailscale command never restarts a server without a bound automat
       bindRecoveryDelaysMs: [],
       ...options,
     });
-    t.after(() => server.close());
+    t.after(async () => {
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
+    });
     detected = TAILSCALE_COMMAND_FAILED;
     return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((response) => response.json());
   };
