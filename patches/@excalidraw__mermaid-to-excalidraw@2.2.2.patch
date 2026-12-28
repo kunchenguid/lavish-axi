@@ -1,0 +1,75 @@
+diff --git a/dist/parseMermaid.js b/dist/parseMermaid.js
+index 54d351d2f90b04ab5a20602bd705e85fcdfa4453..6b1a4de5680d1dd36a8fc517ecbb4a575ac12f67 100644
+--- a/dist/parseMermaid.js
++++ b/dist/parseMermaid.js
+@@ -11,6 +11,16 @@ import { runMermaidTaskSequentially } from "./mermaidExecutionQueue.js";
+ // which can cause performance issues during streaming
+ let lastConfigHash = null;
+ let renderCounter = 0;
++const NATIVE_DIAGRAM_TYPES = new Set([
++    "flowchart-v2",
++    "graph",
++    "sequence",
++    "class",
++    "classDiagram",
++    "er",
++    "state",
++    "stateDiagram",
++]);
+ const hashConfig = (config) => {
+     return JSON.stringify(config);
+ };
+@@ -69,6 +79,12 @@ export const parseMermaid = async (definition, config = MERMAID_CONFIG) => {
+         // alternative that provides access to diagram.db (needed for extracting nodes/edges).
+         // See: https://github.com/mermaid-js/mermaid/issues/XXX
+         const diagram = await mermaid.mermaidAPI.getDiagramFromText(encodeEntities(definition));
++        // Mermaid 11.13+ also applies flowchart.curve to every edge without its own curve.
++        // Class and state edges used to be drawn with the "basis" curve, so keep that.
++        if (["class", "classDiagram", "state", "stateDiagram"].includes(diagram.type)) {
++            mermaid.initialize({ ...mergedConfig, flowchart: { ...mergedConfig.flowchart, curve: "basis" } });
++            lastConfigHash = null;
++        }
+         // Use unique render IDs to avoid conflicts when streaming (performance optimization)
+         const renderId = `mermaid-to-excalidraw-${renderCounter++}`;
+         // Use an off-screen container so Mermaid's temporary DOM insertions don't shift layout.
+@@ -84,6 +100,14 @@ export const parseMermaid = async (definition, config = MERMAID_CONFIG) => {
+             const { svg } = await mermaid.render(renderId, definition, svgContainer);
+             // Append SVG to DOM temporarily to allow querying element dimensions/positions
+             svgContainer.innerHTML = svg;
++            // Mermaid 11.14+ prefixes element ids with the render id. The parsers below look
++            // elements up by their bare ids, so drop the prefix for the types they convert.
++            if (NATIVE_DIAGRAM_TYPES.has(diagram.type)) {
++                const prefix = `${renderId}-`;
++                for (const element of svgContainer.querySelectorAll(`[id^="${prefix}"]`)) {
++                    element.id = element.id.slice(prefix.length);
++                }
++            }
+             let data;
+             try {
+                 switch (diagram.type) {
+diff --git a/dist/parser/er.js b/dist/parser/er.js
+index d2a998e44b2be0bc136003bd45dd6f1154e15ff6..95a278c2b25563f7d35ea2ee214cdf2fc1263875 100644
+--- a/dist/parser/er.js
++++ b/dist/parser/er.js
+@@ -239,7 +239,7 @@ const parseEntity = (entity, containerEl) => {
+     if (dashArray && dashArray !== "none") {
+         container.strokeStyle = "dashed";
+     }
+-    const lines = Array.from(domNode.querySelectorAll(".divider path, path.divider, line.divider"))
++    const lines = Array.from(domNode.querySelectorAll(".divider path:first-child, path.divider, line.divider"))
+         .map((dividerNode) => getDividerLine(dividerNode, containerEl, groupId, entity.id, container.strokeColor, container.strokeWidth, container.strokeStyle))
+         .filter((line) => line !== null);
+     const text = attributeGroups.map((group) => createTextSkeleton(group.x, group.y, group.text, {
+diff --git a/dist/parser/sequence.js b/dist/parser/sequence.js
+index eaf29bb2504527a8f20365a8117bff4e63627453..dd19ec7b539ae61e23461cfbe65c3082bc43fe4b 100644
+--- a/dist/parser/sequence.js
++++ b/dist/parser/sequence.js
+@@ -356,7 +356,7 @@ const parseLoops = (messages, containerEl) => {
+         line.strokeWidth = 2;
+         lines.push(line);
+     });
+-    const loopTextNodes = Array.from(containerEl.querySelectorAll(".loopText"));
++    const loopTextNodes = Array.from(containerEl.querySelectorAll(".loopText, .sectionTitle"));
+     const criticalMessages = messages
+         .filter((message) => message.type === MESSAGE_TYPE.CRITICAL_START)
+         .map((message) => message.message);

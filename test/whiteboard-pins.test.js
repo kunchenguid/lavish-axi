@@ -5,13 +5,14 @@ import test from "node:test";
 // The Mermaid-to-Excalidraw converter reaches into mermaid's rendered DOM and
 // diagram.db internals, and versions past 11.13.0 silently degrade class/ER/
 // state diagrams and subgraph flowcharts to non-editable image fallbacks
-// (mermaid-to-excalidraw#108). The whiteboard bundle therefore pins mermaid
+// (mermaid-to-excalidraw#108) unless the converter is patched for them. The
+// patch in patches/ covers the pinned version, so the whiteboard bundle pins mermaid
 // EXACTLY - independent of the newer Mermaid CDN version artifacts use for
 // rendering. If a bump is attempted, this test forces a deliberate re-probe of
 // native conversion before it lands.
 
 const REQUIRED_EXACT_PINS = {
-  mermaid: "11.12.1",
+  mermaid: "11.17.2",
   "@excalidraw/excalidraw": "0.18.1",
   "@excalidraw/mermaid-to-excalidraw": "2.2.2",
 };
@@ -41,4 +42,12 @@ test("the converter and editor resolve to their pinned versions", () => {
     readJson("../node_modules/@excalidraw/excalidraw/package.json").version,
     REQUIRED_EXACT_PINS["@excalidraw/excalidraw"],
   );
+});
+
+test("the installed converter carries the patch for the pinned mermaid", () => {
+  const source = readFileSync(
+    new URL("../node_modules/@excalidraw/mermaid-to-excalidraw/dist/parseMermaid.js", import.meta.url),
+    "utf8",
+  );
+  assert.match(source, /NATIVE_DIAGRAM_TYPES/);
 });

@@ -209,3 +209,19 @@ test("library icon nodes keep their arrows attached and panel inserts stay named
   assert.equal(result.dropped, 2);
   assert.match(result.summary, /^Added library item fixture\/Gear near \(/);
 });
+
+test("every natively converted Mermaid type stays editable instead of an image", { timeout: 90_000 }, async (t) => {
+  const result = await runBrowserFixture(t, "mermaid-native-conversion");
+  if (!result) return;
+  const { flowchart, sequence, class: classDiagram, er, state } = result.diagrams;
+  for (const [name, diagram] of Object.entries(result.diagrams)) {
+    assert.equal(diagram.imageFallback, false, `${name} fell back to an image`);
+  }
+  for (const id of ["client", "ui", "sdk", "api"]) assert.ok(flowchart.ids.includes(id), `flowchart lost ${id}`);
+  for (const text of ["[expired]", "[valid]"]) assert.ok(sequence.texts.includes(text), `sequence lost ${text}`);
+  assert.ok(classDiagram.texts.some((text) => text.includes("name")));
+  assert.equal(er.emptyLines, 0);
+  assert.ok(er.lines >= 3);
+  // State transitions keep their curved ("basis") path instead of a single corner.
+  assert.ok(state.arrowPoints.every((points) => points > 3));
+});
