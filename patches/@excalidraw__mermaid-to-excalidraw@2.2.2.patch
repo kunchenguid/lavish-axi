@@ -1,5 +1,5 @@
 diff --git a/dist/parseMermaid.js b/dist/parseMermaid.js
-index 54d351d2f90b04ab5a20602bd705e85fcdfa4453..6b1a4de5680d1dd36a8fc517ecbb4a575ac12f67 100644
+index 54d351d2f90b04ab5a20602bd705e85fcdfa4453..6b6abc30820a216e474359266033e1c383be0689 100644
 --- a/dist/parseMermaid.js
 +++ b/dist/parseMermaid.js
 @@ -11,6 +11,16 @@ import { runMermaidTaskSequentially } from "./mermaidExecutionQueue.js";
@@ -47,6 +47,14 @@ index 54d351d2f90b04ab5a20602bd705e85fcdfa4453..6b1a4de5680d1dd36a8fc517ecbb4a57
              let data;
              try {
                  switch (diagram.type) {
+@@ -117,6 +141,7 @@ export const parseMermaid = async (definition, config = MERMAID_CONFIG) => {
+             }
+             catch (error) {
+                 console.error("Error processing Mermaid diagram:", error);
++                svgContainer.innerHTML = svg;
+                 data = convertSvgToGraphImage(svgContainer);
+             }
+             return data;
 diff --git a/dist/parser/er.js b/dist/parser/er.js
 index d2a998e44b2be0bc136003bd45dd6f1154e15ff6..95a278c2b25563f7d35ea2ee214cdf2fc1263875 100644
 --- a/dist/parser/er.js

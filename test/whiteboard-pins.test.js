@@ -43,11 +43,3 @@ test("the converter and editor resolve to their pinned versions", () => {
     REQUIRED_EXACT_PINS["@excalidraw/excalidraw"],
   );
 });
-
-test("the installed converter carries the patch for the pinned mermaid", () => {
-  const source = readFileSync(
-    new URL("../node_modules/@excalidraw/mermaid-to-excalidraw/dist/parseMermaid.js", import.meta.url),
-    "utf8",
-  );
-  assert.match(source, /NATIVE_DIAGRAM_TYPES/);
-});

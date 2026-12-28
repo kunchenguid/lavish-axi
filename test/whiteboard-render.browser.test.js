@@ -224,4 +224,7 @@ test("every natively converted Mermaid type stays editable instead of an image",
   assert.ok(er.lines >= 3);
   // State transitions keep their curved ("basis") path instead of a single corner.
   assert.ok(state.arrowPoints.every((points) => points > 3));
+  assert.equal(result.sequenceImage.imageFallback, true);
+  assert.ok(result.sequenceImage.markerReferences >= 4);
+  assert.deepEqual(result.sequenceImage.danglingMarkers, [], "the sequence image lost its arrow markers");
 });

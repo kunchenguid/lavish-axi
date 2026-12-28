@@ -1,4 +1,4 @@
-/* global location */
+/* global DOMParser, location */
 
 import { parseMermaidToExcalidraw } from "@excalidraw/mermaid-to-excalidraw";
 import { convertToExcalidrawElements } from "@excalidraw/excalidraw";
@@ -38,6 +38,12 @@ const DIAGRAMS = {
   }`,
 };
 
+const SEQUENCE_IMAGE_FALLBACK = `sequenceDiagram
+  autonumber
+  A->>B: Request
+  A-xB: Lost
+  A<<->>B: Sync`;
+
 async function convert(source) {
   const { elements: skeletons } = await parseMermaidToExcalidraw(source, { themeVariables: { fontSize: "16px" } });
   const elements = convertToExcalidrawElements(skeletons, { regenerateIds: false });
@@ -52,10 +58,28 @@ async function convert(source) {
   };
 }
 
+async function convertToImage(source) {
+  const { elements: skeletons, files } = await parseMermaidToExcalidraw(source, {
+    themeVariables: { fontSize: "16px" },
+  });
+  const elements = convertToExcalidrawElements(skeletons, { regenerateIds: false });
+  const [file] = Object.values(files || {});
+  const bytes = Uint8Array.from(atob(file.dataURL.split(",")[1]), (char) => char.charCodeAt(0));
+  const svg = new DOMParser().parseFromString(new TextDecoder().decode(bytes), "text/html");
+  const references = [...svg.querySelectorAll("[marker-start], [marker-end]")].flatMap((element) =>
+    ["marker-start", "marker-end"].flatMap((name) => element.getAttribute(name)?.match(/#([^)"']+)/)?.[1] ?? []),
+  );
+  return {
+    imageFallback: sceneIsImageFallback(elements),
+    markerReferences: references.length,
+    danglingMarkers: references.filter((id) => !svg.getElementById(id)),
+  };
+}
+
 async function run() {
   const diagrams = {};
   for (const [name, source] of Object.entries(DIAGRAMS)) diagrams[name] = await convert(source);
-  return { pass: true, diagrams };
+  return { pass: true, diagrams, sequenceImage: await convertToImage(SEQUENCE_IMAGE_FALLBACK) };
 }
 
 function report(result) {
