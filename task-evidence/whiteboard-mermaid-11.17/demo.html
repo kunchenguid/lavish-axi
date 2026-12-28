@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Whiteboard check</title>
+    <style>
+      body {
+        font: 16px sans-serif;
+        margin: 24px;
+        max-width: 1200px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 20px;
+      }
+      h2 {
+        font-size: 16px;
+        margin: 8px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Mermaid to whiteboard</h1>
+    <div class="grid">
+      <section>
+        <h2>Flowchart with subgraphs</h2>
+        <pre class="mermaid">
+flowchart LR
+  subgraph client [Client side]
+    UI[Web UI] --> SDK[SDK]
+  end
+  subgraph server [Server side]
+    API[API gateway] --> DB[(Postgres)]
+  end
+  SDK -->|HTTPS| API</pre
+        >
+      </section>
+      <section>
+        <h2>Sequence</h2>
+        <pre class="mermaid">
+sequenceDiagram
+  User->>Server: Request
+  alt expired
+    Server-->>User: 401
+  else valid
+    Server-->>User: 200
+  end</pre
+        >
+      </section>
+      <section>
+        <h2>Class</h2>
+        <pre class="mermaid">
+classDiagram
+  class Animal {
+    +String name
+    +eat() void
+  }
+  Animal <|-- Dog
+  Animal --> Leg : has</pre
+        >
+      </section>
+      <section>
+        <h2>ER</h2>
+        <pre class="mermaid">
+erDiagram
+  CUSTOMER ||--o{ ORDER : places
+  CUSTOMER {
+    string name
+    int id PK
+  }</pre
+        >
+      </section>
+      <section>
+        <h2>State</h2>
+        <pre class="mermaid">
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Running : start
+  Running --> Idle : stop
+  state Running {
+    [*] --> Warm
+    Warm --> Hot
+  }</pre
+        >
+      </section>
+    </div>
+    <script type="module">
+      import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.15.0/dist/mermaid.esm.min.mjs";
+      mermaid.initialize({ startOnLoad: true });
+    </script>
+  </body>
+</html>

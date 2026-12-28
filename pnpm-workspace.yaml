@@ -12,3 +12,10 @@ onlyBuiltDependencies:
   - esbuild
 allowBuilds:
   esbuild: true
+
+# @excalidraw/excalidraw and the converter both ask for mermaid ^11.12.1; keep one copy at the pinned version.
+overrides:
+  mermaid: 11.17.2
+
+patchedDependencies:
+  "@excalidraw/mermaid-to-excalidraw@2.2.2": patches/@excalidraw__mermaid-to-excalidraw@2.2.2.patch
