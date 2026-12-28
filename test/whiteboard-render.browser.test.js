@@ -210,6 +210,14 @@ test("library icon nodes keep their arrows attached and panel inserts stay named
   assert.match(result.summary, /^Added library item fixture\/Gear near \(/);
 });
 
+function assertTouches([x, y], box) {
+  const gap = 20;
+  assert.ok(
+    x >= box.x - gap && x <= box.x + box.width + gap && y >= box.y - gap && y <= box.y + box.height + gap,
+    `(${x}, ${y}) does not reach ${JSON.stringify(box)}`,
+  );
+}
+
 test("every natively converted Mermaid type stays editable instead of an image", { timeout: 90_000 }, async (t) => {
   const result = await runBrowserFixture(t, "mermaid-native-conversion");
   if (!result) return;
@@ -220,6 +228,29 @@ test("every natively converted Mermaid type stays editable instead of an image",
   for (const id of ["client", "ui", "sdk", "api"]) assert.ok(flowchart.ids.includes(id), `flowchart lost ${id}`);
   for (const text of ["[expired]", "[valid]"]) assert.ok(sequence.texts.includes(text), `sequence lost ${text}`);
   assert.ok(classDiagram.texts.some((text) => text.includes("name")));
+  const { classSelfRelation, classNote, classDottedNamespace, erSelfRelation } = result.diagrams;
+  const [parent, next, ordinary] = classSelfRelation.arrows;
+  for (const loop of [parent, next]) {
+    assert.deepEqual([loop.from, loop.to], ["Node", "Node"]);
+    assert.ok(loop.points.length > 2, "a self-relation lost its loop");
+    for (const point of [loop.points[0], loop.points.at(-1)]) assertTouches(point, classSelfRelation.boxes.Node);
+  }
+  assert.deepEqual([ordinary.from, ordinary.to], ["Left", "Right"]);
+  const { Left, Right } = classSelfRelation.boxes;
+  const ordinarySpan = ordinary.points.at(-1)[0] - ordinary.points[0][0];
+  assert.ok(Math.abs(ordinarySpan - (Right.x - Left.x - Left.width)) < 20, "the ordinary relation took another route");
+  const connector = classNote.arrows.find((arrow) => arrow.from === "note0");
+  assert.equal(connector.to, "B");
+  assertTouches(connector.points[0], classNote.boxes.note0);
+  assertTouches(connector.points.at(-1), classNote.boxes.B);
+  // Mermaid 11.12.1 laid a dotted namespace out as one group, with its classes side by side.
+  assert.ok(Math.abs(classDottedNamespace.boxes.A.y - classDottedNamespace.boxes.B.y) < 1);
+  const [manages, inDepartment, mentors] = erSelfRelation.arrows;
+  for (const loop of [manages, mentors]) {
+    assert.ok(loop.from && loop.from === loop.to);
+    assert.ok(loop.points.length > 2, "an ER self-relation lost its loop");
+  }
+  assert.notEqual(inDepartment.from, inDepartment.to);
   assert.equal(er.emptyLines, 0);
   assert.ok(er.lines >= 3);
   // State transitions keep their curved ("basis") path instead of a single corner.

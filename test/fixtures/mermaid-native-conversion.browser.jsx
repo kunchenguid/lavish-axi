@@ -23,12 +23,38 @@ const DIAGRAMS = {
     +String name
   }
   Animal <|-- Dog`,
+  classSelfRelation: `classDiagram
+  namespace One {
+    class Node
+  }
+  namespace Two {
+    class Left
+    class Right
+  }
+  Node --> Node : parent
+  Node --> Node : next
+  Left --> Right : ordinary`,
+  classNote: `classDiagram
+  direction LR
+  A <|-- B
+  C --> B
+  note for B "note on B"`,
+  classDottedNamespace: `classDiagram
+  namespace Company.Project {
+    class A
+    class B
+  }
+  A --> B : uses`,
   er: `erDiagram
   CUSTOMER ||--o{ ORDER : places
   CUSTOMER {
     string name
     int id PK
   }`,
+  erSelfRelation: `erDiagram
+  EMPLOYEE ||--o{ EMPLOYEE : manages
+  EMPLOYEE ||--o{ DEPARTMENT : in
+  EMPLOYEE ||--o{ EMPLOYEE : mentors`,
   state: `stateDiagram-v2
   [*] --> Idle
   Idle --> Running : start
@@ -54,6 +80,18 @@ async function convert(source) {
     texts: elements.filter((element) => element.type === "text").map((element) => element.text),
     emptyLines: lines.filter((element) => element.width < 1 && element.height < 1).length,
     lines: lines.length,
+    boxes: Object.fromEntries(
+      elements
+        .filter((element) => element.type === "rectangle")
+        .map(({ id, x, y, width, height }) => [id, { x, y, width, height }]),
+    ),
+    arrows: elements
+      .filter((element) => element.type === "arrow")
+      .map(({ x, y, points, startBinding, endBinding }) => ({
+        from: startBinding?.elementId,
+        to: endBinding?.elementId,
+        points: points.map(([dx, dy]) => [x + dx, y + dy]),
+      })),
     arrowPoints: elements.filter((element) => element.type === "arrow").map((element) => element.points.length),
   };
 }

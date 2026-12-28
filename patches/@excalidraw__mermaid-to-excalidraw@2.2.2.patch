@@ -1,5 +1,5 @@
 diff --git a/dist/parseMermaid.js b/dist/parseMermaid.js
-index 54d351d2f90b04ab5a20602bd705e85fcdfa4453..6b6abc30820a216e474359266033e1c383be0689 100644
+index 54d351d2f90b04ab5a20602bd705e85fcdfa4453..dfd8d2ec2be0dbc3853e8de403bcfddaceb96bf0 100644
 --- a/dist/parseMermaid.js
 +++ b/dist/parseMermaid.js
 @@ -11,6 +11,16 @@ import { runMermaidTaskSequentially } from "./mermaidExecutionQueue.js";
@@ -19,20 +19,24 @@ index 54d351d2f90b04ab5a20602bd705e85fcdfa4453..6b6abc30820a216e474359266033e1c3
  const hashConfig = (config) => {
      return JSON.stringify(config);
  };
-@@ -69,6 +79,12 @@ export const parseMermaid = async (definition, config = MERMAID_CONFIG) => {
+@@ -69,6 +79,16 @@ export const parseMermaid = async (definition, config = MERMAID_CONFIG) => {
          // alternative that provides access to diagram.db (needed for extracting nodes/edges).
          // See: https://github.com/mermaid-js/mermaid/issues/XXX
          const diagram = await mermaid.mermaidAPI.getDiagramFromText(encodeEntities(definition));
 +        // Mermaid 11.13+ also applies flowchart.curve to every edge without its own curve.
 +        // Class and state edges used to be drawn with the "basis" curve, so keep that.
 +        if (["class", "classDiagram", "state", "stateDiagram"].includes(diagram.type)) {
-+            mermaid.initialize({ ...mergedConfig, flowchart: { ...mergedConfig.flowchart, curve: "basis" } });
++            mermaid.initialize({
++                ...mergedConfig,
++                flowchart: { ...mergedConfig.flowchart, curve: "basis" },
++                class: { ...mergedConfig.class, hierarchicalNamespaces: false },
++            });
 +            lastConfigHash = null;
 +        }
          // Use unique render IDs to avoid conflicts when streaming (performance optimization)
          const renderId = `mermaid-to-excalidraw-${renderCounter++}`;
          // Use an off-screen container so Mermaid's temporary DOM insertions don't shift layout.
-@@ -84,6 +100,14 @@ export const parseMermaid = async (definition, config = MERMAID_CONFIG) => {
+@@ -84,6 +104,14 @@ export const parseMermaid = async (definition, config = MERMAID_CONFIG) => {
              const { svg } = await mermaid.render(renderId, definition, svgContainer);
              // Append SVG to DOM temporarily to allow querying element dimensions/positions
              svgContainer.innerHTML = svg;
@@ -47,7 +51,7 @@ index 54d351d2f90b04ab5a20602bd705e85fcdfa4453..6b6abc30820a216e474359266033e1c3
              let data;
              try {
                  switch (diagram.type) {
-@@ -117,6 +141,7 @@ export const parseMermaid = async (definition, config = MERMAID_CONFIG) => {
+@@ -117,6 +145,7 @@ export const parseMermaid = async (definition, config = MERMAID_CONFIG) => {
              }
              catch (error) {
                  console.error("Error processing Mermaid diagram:", error);
@@ -55,11 +59,80 @@ index 54d351d2f90b04ab5a20602bd705e85fcdfa4453..6b6abc30820a216e474359266033e1c3
                  data = convertSvgToGraphImage(svgContainer);
              }
              return data;
+diff --git a/dist/parser/class.js b/dist/parser/class.js
+index da4896a407d5c4ab0985650a4b94007cf256fbda..33c9d50bdbd4e73f4c478fd4aa835601130a244e 100644
+--- a/dist/parser/class.js
++++ b/dist/parser/class.js
+@@ -548,6 +548,13 @@ const parseClasses = (classes, containerEl, lookUpDomId) => {
+ };
+ const parseRelations = (relations, classNodes, containerEl, direction) => {
+     const relationEdges = Array.from(containerEl.querySelectorAll('.edgePaths path[data-edge="true"]:not([id^="edgeNote"]):not([id*="-cyclic-special-"])'));
++    const mergedSelfRelationEdges = new Map();
++    relations.forEach(({ id1, id2 }, index) => {
++        const edgeIndex = relationEdges.findIndex((path) => path.id === `id_${id1}_${id2}_${index + 1}`);
++        if (id1 === id2 && edgeIndex !== -1) {
++            mergedSelfRelationEdges.set(id1, relationEdges.splice(edgeIndex, 1)[0]);
++        }
++    });
+     // If there are no relations, return empty arrays
+     if (relations.length === 0) {
+         return { arrows: [], text: [] };
+@@ -571,6 +578,9 @@ const parseRelations = (relations, classNodes, containerEl, direction) => {
+         let arrow;
+         if (id1 === id2) {
+             const edgePaths = getSelfRelationEdgePaths(id1, containerEl);
++            if (!edgePaths.length && mergedSelfRelationEdges.has(id1)) {
++                edgePaths.push(mergedSelfRelationEdges.get(id1));
++            }
+             if (!edgePaths.length) {
+                 throw new Error(`parseRelations: Cannot find rendered SVG edge for relation ${id1} -> ${id2}`);
+             }
+@@ -713,7 +723,7 @@ const parseRelations = (relations, classNodes, containerEl, direction) => {
+ const parseNotes = (notes, containerEl, classNodes) => {
+     const noteContainers = [];
+     const connectors = [];
+-    notes.forEach((note, index) => {
++    notes.forEach((note) => {
+         const { id, text, class: classId } = note;
+         const node = containerEl.querySelector(`#${id}`);
+         if (!node) {
+@@ -736,7 +746,7 @@ const parseNotes = (notes, containerEl, classNodes) => {
+             if (!classNode) {
+                 throw new Error(`class node with id ${classId} not found!`);
+             }
+-            const edgePath = containerEl.querySelector(`path[id="edgeNote${index + 1}"][data-edge="true"]`);
++            const edgePath = containerEl.querySelector(`path[id="edgeNote${note.index}"][data-edge="true"]`);
+             if (edgePath) {
+                 connectors.push(createArrowFromEdgePath(edgePath, {
+                     strokeStyle: "dotted",
 diff --git a/dist/parser/er.js b/dist/parser/er.js
-index d2a998e44b2be0bc136003bd45dd6f1154e15ff6..95a278c2b25563f7d35ea2ee214cdf2fc1263875 100644
+index d2a998e44b2be0bc136003bd45dd6f1154e15ff6..77c61b765d67da6147df2ce0b5121f5465c8c156 100644
 --- a/dist/parser/er.js
 +++ b/dist/parser/er.js
-@@ -239,7 +239,7 @@ const parseEntity = (entity, containerEl) => {
+@@ -149,7 +149,7 @@ const getStrokeStyle = (pattern) => {
+             return "solid";
+     }
+ };
+-const getRelationshipPaths = (edge, containerEl) => {
++const getRelationshipPaths = (edge, edges, containerEl) => {
+     const directPath = containerEl.querySelector(`path[id="${edge.id}"][data-edge="true"]`);
+     if (directPath) {
+         return [directPath];
+@@ -157,6 +157,13 @@ const getRelationshipPaths = (edge, containerEl) => {
+     if (edge.start !== edge.end) {
+         return [];
+     }
++    const mergedPath = edges
++        .filter((other) => other.start === edge.start && other.end === edge.start)
++        .map((other) => containerEl.querySelector(`path[id="${other.id}"][data-edge="true"]`))
++        .find((path) => path !== null);
++    if (mergedPath) {
++        return [mergedPath];
++    }
+     const cyclicPathIds = [
+         `${edge.start}-cyclic-special-1`,
+         `${edge.start}-cyclic-special-mid`,
+@@ -239,7 +246,7 @@ const parseEntity = (entity, containerEl) => {
      if (dashArray && dashArray !== "none") {
          container.strokeStyle = "dashed";
      }
@@ -68,6 +141,26 @@ index d2a998e44b2be0bc136003bd45dd6f1154e15ff6..95a278c2b25563f7d35ea2ee214cdf2f
          .map((dividerNode) => getDividerLine(dividerNode, containerEl, groupId, entity.id, container.strokeColor, container.strokeWidth, container.strokeStyle))
          .filter((line) => line !== null);
      const text = attributeGroups.map((group) => createTextSkeleton(group.x, group.y, group.text, {
+@@ -253,8 +260,8 @@ const parseEntity = (entity, containerEl) => {
+     }));
+     return { container, lines, text };
+ };
+-const parseRelationship = (edge, containerEl) => {
+-    const edgePaths = getRelationshipPaths(edge, containerEl);
++const parseRelationship = (edge, edges, containerEl) => {
++    const edgePaths = getRelationshipPaths(edge, edges, containerEl);
+     if (!edgePaths.length) {
+         throw new Error(`ER relationship ${edge.id} not found in rendered SVG`);
+     }
+@@ -309,7 +316,7 @@ export const parseMermaidERDiagram = (db, containerEl) => {
+         lines.push(...parsedEntity.lines);
+         text.push(...parsedEntity.text);
+     });
+-    const arrows = edges.map((edge) => parseRelationship(edge, containerEl));
++    const arrows = edges.map((edge) => parseRelationship(edge, edges, containerEl));
+     return {
+         type: "erd",
+         nodes: [containers],
 diff --git a/dist/parser/sequence.js b/dist/parser/sequence.js
 index eaf29bb2504527a8f20365a8117bff4e63627453..dd19ec7b539ae61e23461cfbe65c3082bc43fe4b 100644
 --- a/dist/parser/sequence.js

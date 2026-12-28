@@ -8,7 +8,7 @@ overrides:
   mermaid: 11.17.2
 
 patchedDependencies:
-  "@excalidraw/mermaid-to-excalidraw@2.2.2": 2862acc30e886c8b137ab793e2a866becaa3663713967c521c88254b25bdb9e4
+  "@excalidraw/mermaid-to-excalidraw@2.2.2": 4b390009e907818b84e52d747c7986f395d726f89c9470ca38cb07bcc3021b05
 
 importers:
   .:
@@ -49,7 +49,7 @@ importers:
         version: 0.18.1(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       "@excalidraw/mermaid-to-excalidraw":
         specifier: 2.2.2
-        version: 2.2.2(patch_hash=2862acc30e886c8b137ab793e2a866becaa3663713967c521c88254b25bdb9e4)
+        version: 2.2.2(patch_hash=4b390009e907818b84e52d747c7986f395d726f89c9470ca38cb07bcc3021b05)
       "@types/node":
         specifier: ^25.6.2
         version: 25.7.0
@@ -2493,7 +2493,7 @@ snapshots:
     dependencies:
       "@braintree/sanitize-url": 6.0.2
       "@excalidraw/laser-pointer": 1.3.1
-      "@excalidraw/mermaid-to-excalidraw": 2.2.2(patch_hash=2862acc30e886c8b137ab793e2a866becaa3663713967c521c88254b25bdb9e4)
+      "@excalidraw/mermaid-to-excalidraw": 2.2.2(patch_hash=4b390009e907818b84e52d747c7986f395d726f89c9470ca38cb07bcc3021b05)
       "@excalidraw/random-username": 1.1.0
       "@radix-ui/react-popover": 1.1.6(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
       "@radix-ui/react-tabs": 1.0.2(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
@@ -2533,7 +2533,7 @@ snapshots:
 
   "@excalidraw/markdown-to-text@0.1.2": {}
 
-  "@excalidraw/mermaid-to-excalidraw@2.2.2(patch_hash=2862acc30e886c8b137ab793e2a866becaa3663713967c521c88254b25bdb9e4)":
+  "@excalidraw/mermaid-to-excalidraw@2.2.2(patch_hash=4b390009e907818b84e52d747c7986f395d726f89c9470ca38cb07bcc3021b05)":
     dependencies:
       "@excalidraw/markdown-to-text": 0.1.2
       "@mermaid-js/parser": 0.6.3
