@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 
+import { chatEntryForPrompt } from "../src/chat-messages.js";
 import { createChromeHtml } from "../src/server.js";
 
 const sourceUrl = new URL("../src/chrome-client.js", import.meta.url);
@@ -16,7 +17,9 @@ const servedChromeIds = new Set(
   ),
 );
 
-/** @typedef {{ key: string, file: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number, modeToggleHotkeyKey?: string, initialLayoutWarnings?: any[], chromeLoadToken?: string, initialArtifactRevision?: number, initialArtifactLoadToken?: string, initialArtifactLoadSequence?: number, attachmentMaxBytes?: number, attachmentMaxCount?: number, attachmentAcceptedMime?: string[], initialEnded?: boolean, initialEndedBy?: string | null }} HarnessSessionData */
+const SERVED_TAB_ICON = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>";
+
+/** @typedef {{ key: string, file: string, layoutGateEnabled?: boolean, layoutGateMaxHoldMs?: number, modeToggleHotkeyKey?: string, initialChat?: any[], initialChatAckIds?: string[], initialChatRevision?: number, initialLayoutWarnings?: any[], chromeLoadToken?: string, initialArtifactRevision?: number, initialArtifactLoadToken?: string, initialArtifactLoadSequence?: number, attachmentMaxBytes?: number, attachmentMaxCount?: number, attachmentAcceptedMime?: string[], initialEnded?: boolean, initialEndedBy?: string | null, revisionPalette?: { hex: string, borderStyle: string, pattern: string }[] }} HarnessSessionData */
 /** @type {HarnessSessionData} */
 const defaultSessionData = {
   key: "abc",
@@ -25,6 +28,53 @@ const defaultSessionData = {
   attachmentAcceptedMime: ["image/png", "image/jpeg", "image/webp"],
 };
 
+const PROMPT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+function publicQueuedPrompt(prompt) {
+  const rest = { ...prompt };
+  delete rest.prompt_id;
+  return rest;
+}
+
+function publicQueued(chrome) {
+  return chrome.queued().map(publicQueuedPrompt);
+}
+
+function publicPostedBody(body) {
+  if (!body || !Array.isArray(body.prompts)) return body;
+  return { ...body, prompts: body.prompts.map(publicQueuedPrompt) };
+}
+
+function assertPromptIdentity(id) {
+  assert.match(String(id || ""), PROMPT_ID_RE);
+}
+
+// A sent user bubble ends with its delivery receipt (docs/delivery-acks.md). Tests about the
+// bubble's words, anchor, and thumbnails compare everything before it; the receipt has its own tests.
+function withoutReceipt(html) {
+  return String(html).replace(/<div class="receipt">[\s\S]*<\/div>$/, "");
+}
+
+function identicalProjectionNote(offset) {
+  return {
+    prompt: "Make this phrase punchier",
+    selector: "main > p",
+    tag: "text",
+    text: "marketing site",
+    target: {
+      type: "text-range",
+      text: "marketing site",
+      selector: "main > p",
+      commonAncestorSelector: "main > p",
+      start: { selector: "main > p", path: [], offset },
+      end: { selector: "main > p", path: [], offset: offset + 14 },
+    },
+  };
+}
+
+const UNSENT_OWNERSHIP_COPY =
+  "Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along.";
+
 async function createChromeHarness({
   fetchImpl = /** @type {(url?: any, init?: any) => Promise<any>} */ (
     async () => ({ ok: true, json: async () => ({}) })
@@ -32,6 +82,10 @@ async function createChromeHarness({
   sessionData = defaultSessionData,
   artifactSrc = "",
   storage = new Map(),
+  // The viewer-wide localStorage, kept apart from the per-tab sessionStorage above. `localStorageThrows`
+  // models a browser that refuses storage access outright (private mode, blocked site data).
+  localStore = new Map(),
+  localStorageThrows = false,
   beginLoadResponses = [],
   handoffResponses = [],
   storedQueue = null,
@@ -52,15 +106,25 @@ async function createChromeHarness({
   const postedToFrame = [];
   const postedToWhiteboard = [];
   const inlineWhiteboards = [];
-  const eventSources = [];
+  const webSockets = [];
   const windowListeners = new Map();
   const documentListeners = new Map();
   const elements = new Map();
+  let tabIcon = {
+    attrs: { rel: "icon", href: SERVED_TAB_ICON },
+    getAttribute(name) {
+      return name in this.attrs ? this.attrs[name] : null;
+    },
+    replaceWith(next) {
+      tabIcon = next;
+    },
+  };
   const timers = new Map();
   const srcLoads = [];
   const beginRequests = [];
   const artifactBeginRequests = [];
   const focusLog = [];
+  const clipboardWrites = [];
   let activeElement = null;
   let nextTimerId = 1;
   let reloadCount = 0;
@@ -102,7 +166,15 @@ async function createChromeHarness({
       type: "",
       className: "",
       value: "",
-      innerHTML: "",
+      html: "",
+      // Assigning innerHTML replaces the element's subtree, as the real DOM does.
+      get innerHTML() {
+        return this.html;
+      },
+      set innerHTML(value) {
+        this.html = String(value);
+        this.children = [];
+      },
       textContent: "",
       scrollTop: 0,
       scrollHeight: 0,
@@ -143,16 +215,48 @@ async function createChromeHarness({
         if (handler) handler(event);
       },
       querySelectorAll(selector) {
+        if (id === "queuedLog" && selector === ".queued-remove") {
+          return [...this.innerHTML.matchAll(/class="queued-remove"[^>]*data-index="(\d+)"/g)].map((match) => {
+            const close = element(`queued-remove-${match[1]}`);
+            close.dataset.index = match[1];
+            return close;
+          });
+        }
+        if (id === "queuedLog" && selector === ".queued-edit-input") {
+          // One textarea stands in for the editor across renders, mounted only while the log
+          // renders it, so a test can place the caret and watch whether a render moves it.
+          const editor = element("queued-edit-input");
+          const match = this.innerHTML.match(/class="queued-edit-input"[^>]*>([^<]*)</);
+          editor.parentElement = match ? this : null;
+          if (!match) return [];
+          editor.value = match[1];
+          return [editor];
+        }
         const matches = [];
         const walk = (node) => {
           for (const child of node.children || []) {
-            if (typeof selector === "string" && selector.startsWith(".")) {
+            // The receipt line lives in the bubble's markup, not in `children`: hand back a node
+            // whose text edits that span in place, leaving the rest of the bubble untouched.
+            if (selector === ".receipt-note" && /<span class="receipt-note">[^<]*<\/span>/.test(child.html)) {
+              matches.push({
+                set textContent(value) {
+                  child.html = child.html.replace(
+                    /<span class="receipt-note">[^<]*<\/span>/,
+                    '<span class="receipt-note">' + String(value) + "</span>",
+                  );
+                },
+              });
+            }
+            const childClasses = String(child.className || "").split(/\s+/);
+            if (selector === ".bubble.user,.bubble.agent:not(.agent-working)") {
               if (
-                String(child.className || "")
-                  .split(/\s+/)
-                  .includes(selector.slice(1))
+                childClasses.includes("bubble") &&
+                (childClasses.includes("user") ||
+                  (childClasses.includes("agent") && !childClasses.includes("agent-working")))
               )
                 matches.push(child);
+            } else if (typeof selector === "string" && selector.startsWith(".")) {
+              if (childClasses.includes(selector.slice(1))) matches.push(child);
             }
             walk(child);
           }
@@ -192,6 +296,8 @@ async function createChromeHarness({
       click(event = {}) {
         this.clicked = true;
         if (typeof this.onclick === "function") return this.onclick(event);
+        const handler = listeners.get("click");
+        if (handler) return handler(event);
         return undefined;
       },
       remove() {
@@ -200,12 +306,26 @@ async function createChromeHarness({
         parent.children = parent.children.filter((child) => child !== this);
         this.parentElement = null;
       },
+      replaceWith(replacement) {
+        const parent = this.parentElement;
+        if (!parent) return;
+        const index = parent.children.indexOf(this);
+        if (index === -1) return;
+        parent.children[index] = replacement;
+        replacement.parentElement = parent;
+        this.parentElement = null;
+      },
       focus() {
         this.focused = true;
         activeElement = this;
         focusLog.push(this.id);
       },
       select() {},
+      setSelectionRange(start, end, direction = "none") {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+        this.selectionDirection = direction;
+      },
       scrollIntoView(options) {
         this.scrolledIntoView = options;
       },
@@ -244,6 +364,7 @@ async function createChromeHarness({
   element("shareDialog").hidden = true;
   element("moreMenu").hidden = true;
   element("warningsDrawer").hidden = true;
+  element("revisionsDrawer").hidden = true;
   const whiteboardFrame = element("whiteboardFrame");
   whiteboardFrame.contentWindow = {
     postMessage(message) {
@@ -283,31 +404,61 @@ async function createChromeHarness({
     ...(fakeClock ? { Date: { now: () => clockNow, parse: Date.parse } } : {}),
     fetch: harnessFetch,
     location: {
+      protocol: "http:",
+      host: "lavish.test",
       reload() {
         reloadCount += 1;
       },
     },
-    navigator: {},
+    navigator: {
+      clipboard: {
+        async writeText(value) {
+          clipboardWrites.push(String(value));
+        },
+      },
+    },
     setTimeout: fakeSetTimeout,
+    crypto: globalThis.crypto,
     URL: {
       createObjectURL() {
         return "blob:lavish-test";
       },
       revokeObjectURL() {},
     },
-    EventSource: class FakeEventSource {
+    WebSocket: class FakeWebSocket {
+      static OPEN = 1;
+
       constructor(url) {
         this.url = url;
-        this.listeners = new Map();
-        eventSources.push(this);
+        this.readyState = 1;
+        this.protocolListeners = new Map();
+        // Existing behavior tests dispatch named live events through this helper. Translate those
+        // named dispatches onto the WebSocket wire message so they continue exercising the real
+        // client event decoder instead of reaching into implementation source.
+        this.listeners = {
+          get: (type) => {
+            if (this.protocolListeners.has(type)) return this.protocolListeners.get(type);
+            const onMessage = this.protocolListeners.get("message");
+            if (!onMessage) return undefined;
+            return (event = {}) =>
+              onMessage({
+                data: JSON.stringify({ type, data: JSON.parse(event.data || "{}") }),
+              });
+          },
+        };
+        webSockets.push(this);
       }
 
       addEventListener(type, handler) {
-        this.listeners.set(type, handler);
+        this.protocolListeners.set(type, handler);
       }
     },
     document: {
+      // The tab as the server served it: the artifact's title and its icon link.
+      title: "Plan \u00b7 Lavish",
       body: element("body"),
+      head: { appendChild: (link) => (tabIcon = link) },
+      querySelector: (selector) => (selector === 'link[rel~="icon"]' ? tabIcon : null),
       get activeElement() {
         return activeElement;
       },
@@ -327,6 +478,12 @@ async function createChromeHarness({
       createElement(tag) {
         const el = element(`${tag}-${elements.size}`);
         el.tagName = tag.toUpperCase();
+        el.attrs = {};
+        el.setAttribute = (name, value) => (el.attrs[name] = String(value));
+        el.getAttribute = (name) => (name in el.attrs ? el.attrs[name] : null);
+        el.replaceWith = (next) => {
+          if (tabIcon === el) tabIcon = next;
+        };
         return el;
       },
       execCommand() {
@@ -342,6 +499,20 @@ async function createChromeHarness({
       },
       removeItem(key) {
         storage.delete(key);
+      },
+    },
+    localStorage: {
+      getItem(key) {
+        if (localStorageThrows) throw new Error("SecurityError: storage disabled");
+        return localStore.has(key) ? localStore.get(key) : null;
+      },
+      setItem(key, value) {
+        if (localStorageThrows) throw new Error("SecurityError: storage disabled");
+        localStore.set(key, String(value));
+      },
+      removeItem(key) {
+        if (localStorageThrows) throw new Error("SecurityError: storage disabled");
+        localStore.delete(key);
       },
     },
     window: {
@@ -384,6 +555,7 @@ async function createChromeHarness({
     frame,
     postedToFrame,
     postedToWhiteboard,
+    clipboardWrites,
     createInlineWhiteboard() {
       const posted = [];
       // A real inline whiteboard frame is created by the SDK inside the
@@ -413,8 +585,24 @@ async function createChromeHarness({
       return { source, posted };
     },
     eventSource() {
-      assert.equal(eventSources.length, 1);
-      return eventSources[0];
+      assert.equal(webSockets.length, 1);
+      return webSockets[0];
+    },
+    webSocket() {
+      assert.equal(webSockets.length, 1);
+      return webSockets[0];
+    },
+    webSocketAt(index) {
+      return webSockets[index];
+    },
+    webSocketCount() {
+      return webSockets.length;
+    },
+    messageHandlers() {
+      return windowListeners.get("message") || [];
+    },
+    tab() {
+      return { title: context.document.title, icon: tabIcon ? tabIcon.getAttribute("href") : null };
     },
     sendFrameMessage(data) {
       const handlers = windowListeners.get("message") || [];
@@ -425,6 +613,18 @@ async function createChromeHarness({
       // a harness that patches it in silently passes even when the real send omits
       // the token (that is exactly how the token-less attachment upload shipped).
       for (const handler of handlers) handler({ source: frame.contentWindow, data });
+    },
+    sendSnapshot(snapshot) {
+      const request = [...postedToFrame].reverse().find((message) => message.type === "lavish:requestSnapshot");
+      assert.ok(request?.snapshot_request_id, "the chrome requested a correlated snapshot");
+      const handlers = windowListeners.get("message") || [];
+      assert.ok(handlers.length > 0, "chrome-client registered a message handler");
+      for (const handler of handlers) {
+        handler({
+          source: frame.contentWindow,
+          data: { type: "lavish:snapshot", snapshot, snapshot_request_id: request.snapshot_request_id },
+        });
+      }
     },
     sendWhiteboardMessage(data) {
       const handlers = windowListeners.get("message") || [];
@@ -473,6 +673,7 @@ async function createChromeHarness({
     },
     focusLog,
     storage,
+    localStore,
     warningRows() {
       return element("warningsList").children.filter((child) => String(child.className).startsWith("warning-row"));
     },
@@ -516,6 +717,1049 @@ async function createChromeHarness({
     },
   };
 }
+
+test("chrome client carries live events over a WebSocket outside the HTTP connection pool", async () => {
+  const chrome = await createChromeHarness();
+
+  assert.equal(chrome.webSocket().url, "ws://lavish.test/events/abc");
+  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "listening" }) });
+  assert.equal(chrome.element("presenceBanner").hidden, true);
+});
+
+test("chrome reconnects its live WebSocket and syncs missed chat", async () => {
+  const chrome = await createChromeHarness();
+  const firstSocket = chrome.webSocket();
+
+  firstSocket.protocolListeners.get("close")();
+  chrome.runTimers(500);
+
+  assert.equal(chrome.webSocketCount(), 2);
+  const reconnectedSocket = chrome.webSocketAt(1);
+  assert.equal(reconnectedSocket.url, "ws://lavish.test/events/abc");
+  reconnectedSocket.listeners.get("chat-sync")({
+    data: JSON.stringify({ chat: [{ role: "agent", text: "Missed while disconnected" }] }),
+  });
+  assert.match(chrome.element("chatLog").lastAppendedChild.innerHTML, /Missed while disconnected/);
+});
+
+test("a reconnect's stale initial sync cannot erase a newer reply", async () => {
+  const sent = { role: "user", kind: "message", text: "Sent note" };
+  const reply = { role: "agent", text: "New reply", html: "<p>New reply</p>" };
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [sent] },
+  });
+
+  chrome.webSocket().protocolListeners.get("close")();
+  chrome.runTimers(500);
+  const reconnectedSocket = chrome.webSocketAt(1);
+  reconnectedSocket.listeners.get("agent-reply")({ data: JSON.stringify(reply) });
+  reconnectedSocket.listeners.get("chat-sync")({ data: JSON.stringify({ chat: [sent] }) });
+
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 2);
+  assert.match(bubbles[0].innerHTML, /Sent note/);
+  assert.equal(bubbles[1].innerHTML, '<small>Agent</small><div class="chat-md"><p>New reply</p></div>');
+});
+
+test("a reconnect cannot settle an identical note this tab never submitted", async () => {
+  const postedBodies = [];
+  const identicalEntry = { role: "user", kind: "message", text: "Same note" };
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/prompts")) {
+        postedBodies.push(JSON.parse(init.body));
+        return {
+          ok: true,
+          json: async () => ({ status: "queued", chat: [identicalEntry, identicalEntry] }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  chrome.webSocket().protocolListeners.get("close")();
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Same note", selector: "", tag: "message", text: "Freeform message" },
+  });
+  chrome.runTimers(500);
+  chrome.webSocketAt(1).listeners.get("chat-sync")({
+    data: JSON.stringify({ chat: [identicalEntry] }),
+  });
+
+  assert.equal(chrome.queued().length, 1);
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  assert.equal(postedBodies.length, 1);
+  assert.equal(postedBodies[0].prompts[0].prompt, "Same note");
+});
+
+test("a queued send stalled at POST becomes visibly recoverable", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) return new Promise(() => {});
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.element("chatInput").value = "Do not lose this";
+
+  chrome.element("send").click();
+
+  assert.equal(chrome.element("chatInput").value, "");
+  assert.match(chrome.element("queuedLog").innerHTML, /Do not lose this/);
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Do not lose this"],
+  );
+
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  chrome.runTimers(10_000);
+
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.match(chrome.element("sendHint").textContent, /saved in this tab/i);
+  assert.match(chrome.element("sendHint").textContent, /check that the server is running/i);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  chrome.runTimers(2600);
+  assert.equal(chrome.element("sendHint").hidden, false, "the actionable failure remains until the next action");
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Do not lose this"],
+  );
+});
+
+test("a queued send falls back without a snapshot and ignores a late snapshot", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true };
+    },
+  });
+  chrome.element("chatInput").value = "Deliver even if the artifact navigated away";
+
+  chrome.element("send").click();
+  const snapshotRequest = chrome.postedToFrame.at(-1);
+  assert.equal(snapshotRequest.type, "lavish:requestSnapshot");
+  assert.equal(typeof snapshotRequest.snapshot_request_id, "string");
+
+  chrome.runTimers(4999);
+  await flushPromises();
+  assert.equal(posts.length, 0, "the snapshot wait does not fall back before five seconds");
+
+  chrome.runTimers(5000);
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 1);
+  assertPromptIdentity(posts[0].body.prompts[0].prompt_id);
+  assert.deepEqual(
+    posts.map((post) => ({ ...post, body: publicPostedBody(post.body) })),
+    [
+      {
+        url: "/api/abc/prompts",
+        body: {
+          prompts: [
+            {
+              uid: "",
+              prompt: "Deliver even if the artifact navigated away",
+              selector: "",
+              tag: "message",
+              text: "Freeform message",
+            },
+          ],
+          domSnapshot: "",
+        },
+      },
+    ],
+  );
+  assert.equal(chrome.queued().length, 0);
+
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Keep this for later", selector: "h2", tag: "annotation", text: "Later" },
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "late snapshot",
+    snapshot_request_id: snapshotRequest.snapshot_request_id,
+  });
+  await flushPromises();
+
+  assert.equal(posts.length, 1, "a late snapshot must not submit the batch twice");
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Keep this for later"],
+    "a late snapshot must not submit newer work the user has not sent",
+  );
+});
+
+test("Copy snapshot stays independent while a Send snapshot is pending", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true };
+    },
+  });
+  chrome.element("chatInput").value = "Wait for this snapshot";
+
+  chrome.element("send").click();
+  const submitRequest = chrome.postedToFrame.at(-1);
+  chrome.element("copySnapshot").click();
+  const copyRequest = chrome.postedToFrame.at(-1);
+  assert.notEqual(copyRequest.snapshot_request_id, submitRequest.snapshot_request_id);
+
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "uid=7 copied body",
+    snapshot_request_id: copyRequest.snapshot_request_id,
+  });
+  await flushPromises();
+
+  assert.deepEqual(chrome.clipboardWrites, ["uid=7 copied body"]);
+  assert.equal(posts.length, 0, "the Copy reply must not complete the pending Send");
+
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "uid=8 submitted body",
+    snapshot_request_id: submitRequest.snapshot_request_id,
+  });
+  await flushPromises();
+
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].body.domSnapshot, "uid=8 submitted body");
+});
+
+test("a Send only submits prompts present when that action started", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true };
+    },
+  });
+  chrome.element("chatInput").value = "First batch";
+
+  chrome.element("send").click();
+  const firstRequest = chrome.postedToFrame.at(-1);
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Later work", selector: "h2", tag: "annotation", text: "Later" },
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "uid=1 body",
+    snapshot_request_id: firstRequest.snapshot_request_id,
+  });
+  await flushPromises();
+
+  assert.deepEqual(
+    posts[0].body.prompts.map((prompt) => prompt.prompt),
+    ["First batch"],
+  );
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Later work"],
+  );
+});
+
+test("an older out-of-order snapshot cannot submit work queued after a newer Send completed", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true };
+    },
+  });
+
+  chrome.element("chatInput").value = "First batch";
+  chrome.element("send").click();
+  const firstRequest = chrome.postedToFrame.at(-1);
+  chrome.element("chatInput").value = "Second batch";
+  chrome.element("send").click();
+  const secondRequest = chrome.postedToFrame.at(-1);
+
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "newer snapshot",
+    snapshot_request_id: secondRequest.snapshot_request_id,
+  });
+  await flushPromises();
+  assert.equal(posts.length, 1);
+  assert.deepEqual(
+    posts[0].body.prompts.map((prompt) => prompt.prompt),
+    ["First batch", "Second batch"],
+  );
+
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Not sent yet", selector: "h2", tag: "annotation", text: "Later" },
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "older snapshot",
+    snapshot_request_id: firstRequest.snapshot_request_id,
+  });
+  await flushPromises();
+
+  assert.equal(posts.length, 1, "the superseded request cannot create another POST");
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Not sent yet"],
+  );
+});
+
+test("a Send started after another snapshot wins remains live while that POST is in flight", async () => {
+  const posts = [];
+  let releaseFirstPost = () => {};
+  const firstPost = new Promise((resolve) => {
+    releaseFirstPost = () => resolve();
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (posts.length === 1) await firstPost;
+      return { ok: true };
+    },
+  });
+
+  chrome.element("chatInput").value = "First";
+  chrome.element("send").click();
+  chrome.element("chatInput").value = "Second";
+  chrome.element("send").click();
+  const winningRequest = chrome.postedToFrame.at(-1);
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "winning snapshot",
+    snapshot_request_id: winningRequest.snapshot_request_id,
+  });
+  await flushPromises();
+  assert.equal(posts.length, 1);
+
+  chrome.element("chatInput").value = "Third";
+  chrome.element("send").click();
+  const laterRequest = chrome.postedToFrame.at(-1);
+  releaseFirstPost();
+  await flushPromises();
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Third"],
+  );
+
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "later snapshot",
+    snapshot_request_id: laterRequest.snapshot_request_id,
+  });
+  await flushPromises();
+
+  assert.equal(posts.length, 2);
+  assert.deepEqual(
+    posts[1].body.prompts.map((prompt) => prompt.prompt),
+    ["Third"],
+  );
+});
+
+test("an older success preserves stall guidance for a later pending send", async () => {
+  const posts = [];
+  let releaseFirstPost = () => {};
+  const firstPost = new Promise((resolve) => {
+    releaseFirstPost = () => resolve({ ok: true });
+  });
+  let releaseSecondPost = () => {};
+  const secondPost = new Promise((resolve) => {
+    releaseSecondPost = () => resolve({ ok: true });
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      return posts.length === 1 ? firstPost : secondPost;
+    },
+  });
+
+  chrome.element("chatInput").value = "First batch";
+  chrome.element("send").click();
+  chrome.sendSnapshot("first snapshot");
+  await flushPromises();
+
+  chrome.element("chatInput").value = "Second batch";
+  chrome.element("send").click();
+  chrome.sendSnapshot("second snapshot");
+  chrome.runTimers(10_000);
+
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.match(chrome.element("sendHint").textContent, /still trying to send/i);
+
+  releaseFirstPost();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 2);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /still trying to send/i);
+
+  releaseSecondPost();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("sendHint").hidden, true);
+});
+
+test("a redundant zero-prompt send clears obsolete stall guidance", async () => {
+  const posts = [];
+  let releaseFirstPost = () => {};
+  const firstPost = new Promise((resolve) => {
+    releaseFirstPost = () => resolve({ ok: true });
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      return firstPost;
+    },
+  });
+
+  chrome.element("chatInput").value = "Shared batch";
+  chrome.element("send").click();
+  chrome.sendSnapshot("first snapshot");
+  await flushPromises();
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("redundant snapshot");
+  chrome.runTimers(10_000);
+  assert.match(chrome.element("sendHint").textContent, /still trying to send/i);
+
+  releaseFirstPost();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 1);
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("sendHint").hidden, true);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), false);
+});
+
+test("a failed terminal-only end shows retry guidance", async () => {
+  const calls = [];
+  let releasePromptPost = () => {};
+  const promptPost = new Promise((resolve) => {
+    releasePromptPost = () => resolve({ ok: true });
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      calls.push(url);
+      if (String(url).endsWith("/prompts")) return promptPost;
+      if (String(url).endsWith("/end")) return { ok: false };
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("chatInput").value = "Shared terminal batch";
+  chrome.element("send").click();
+  chrome.sendSnapshot("first snapshot");
+  await flushPromises();
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("terminal snapshot");
+  releasePromptPost();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(calls.filter((url) => String(url).endsWith("/prompts")).length, 1);
+  assert.equal(calls.filter((url) => String(url).endsWith("/end")).length, 1);
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("send").disabled, true);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /click Send & End to retry the same batch/i);
+});
+
+test("a failed in-flight POST preserves and runs a completed later Send & End", async () => {
+  const posts = [];
+  let rejectFirstPost = () => {};
+  const firstPost = new Promise((_, reject) => {
+    rejectFirstPost = () => reject(new Error("network unavailable"));
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (posts.length === 1) await firstPost;
+      return { ok: true };
+    },
+  });
+
+  chrome.element("chatInput").value = "First batch";
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 first");
+  await flushPromises();
+  assert.equal(posts.length, 1);
+
+  chrome.element("chatInput").value = "Final batch";
+  chrome.element("sendAndEnd").click();
+  const finalRequest = chrome.postedToFrame.at(-1);
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "uid=2 final",
+    snapshot_request_id: finalRequest.snapshot_request_id,
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Unsent later work", selector: "h2", tag: "annotation", text: "Later" },
+  });
+
+  rejectFirstPost();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 2);
+  assert.deepEqual(
+    posts[1].body.prompts.map((prompt) => prompt.prompt),
+    ["First batch", "Final batch"],
+  );
+  assert.equal(posts[1].body.domSnapshot, "uid=2 final");
+  assert.equal(posts[1].body.endSession, true);
+  assert.equal(
+    posts.flatMap((post) => post.body.prompts).filter((prompt) => prompt.prompt === "Final batch").length,
+    1,
+  );
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    [],
+  );
+  assert.equal(chrome.element("sendHint").hidden, true);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), false);
+  assert.equal(chrome.element("sendAndEnd").disabled, true);
+});
+
+test("a later successful batch clears an earlier failure after delivering everything", async () => {
+  const posts = [];
+  let rejectFirstPost = () => {};
+  const firstPost = new Promise((_, reject) => {
+    rejectFirstPost = () => reject(new Error("network unavailable"));
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (posts.length === 1) await firstPost;
+      return { ok: true };
+    },
+  });
+
+  chrome.element("chatInput").value = "First batch";
+  chrome.element("send").click();
+  chrome.sendSnapshot("first snapshot");
+  await flushPromises();
+
+  chrome.element("chatInput").value = "Second batch";
+  chrome.element("send").click();
+  chrome.sendSnapshot("second snapshot");
+  rejectFirstPost();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 2);
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("sendHint").hidden, true);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), false);
+});
+
+test("an older successful send preserves a newer terminal preparation failure", async () => {
+  let releaseFirstPost = () => {};
+  const firstPost = new Promise((resolve) => {
+    releaseFirstPost = () => resolve({ ok: true });
+  });
+  let failPreparation = () => {};
+  const preparation = new Promise((_, reject) => {
+    failPreparation = () => reject(new Error("preparation unavailable"));
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) return firstPost;
+      if (String(url).endsWith("/layout-warnings/queue")) return preparation;
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("chatInput").value = "Already sending";
+  chrome.element("send").click();
+  chrome.sendSnapshot("first snapshot");
+  await flushPromises();
+
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+  chrome.element("warningsQueueButton").click();
+  chrome.element("sendAndEnd").click();
+  failPreparation();
+  await flushPromises();
+
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+  releaseFirstPost();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+});
+
+test("Send & End falls back without a snapshot and preserves the atomic end intent", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true };
+    },
+  });
+  chrome.element("chatInput").value = "Final answer";
+
+  chrome.element("sendAndEnd").click();
+  chrome.runTimers(5000);
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, "/api/abc/prompts");
+  assert.equal(posts[0].body.domSnapshot, "");
+  assert.equal(posts[0].body.endSession, true);
+  assert.equal(chrome.element("sendAndEnd").disabled, true);
+});
+
+test("Send & End reserves its terminal batch and only retries that batch after failure", async () => {
+  const posts = [];
+  let rejectFirstPost = () => {};
+  const firstPost = new Promise((_, reject) => {
+    rejectFirstPost = () => reject(new Error("network unavailable"));
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (posts.length === 1) await firstPost;
+      return { ok: true };
+    },
+  });
+  chrome.element("chatInput").value = "Terminal batch";
+
+  chrome.element("sendAndEnd").click();
+  const firstRequest = chrome.postedToFrame.at(-1);
+  assert.equal(chrome.element("send").disabled, true);
+  assert.equal(chrome.element("sendAndEnd").disabled, true);
+  assert.equal(chrome.element("annotation").disabled, true);
+  assert.equal(chrome.element("chatInput").disabled, true);
+  assert.equal(chrome.element("end").disabled, true);
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Rejected later annotation", selector: "h2", tag: "annotation", text: "Later" },
+  });
+  chrome.element("chatInput").value = "Rejected later send";
+  chrome.element("send").click();
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "uid=1 terminal",
+    snapshot_request_id: firstRequest.snapshot_request_id,
+  });
+  await flushPromises();
+  assert.equal(posts.length, 1);
+  chrome.element("end").click();
+  await flushPromises();
+  assert.equal(posts.length, 1);
+
+  rejectFirstPost();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.element("send").disabled, true);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.equal(chrome.element("annotation").disabled, true);
+  assert.equal(chrome.element("chatInput").disabled, true);
+  assert.equal(chrome.element("end").disabled, true);
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Terminal batch"],
+  );
+
+  const reloaded = await createChromeHarness({
+    storage: chrome.storage,
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true };
+    },
+  });
+  assert.equal(reloaded.element("send").disabled, true);
+  assert.equal(reloaded.element("sendAndEnd").disabled, false);
+  assert.equal(reloaded.element("annotation").disabled, true);
+  assert.equal(reloaded.element("chatInput").disabled, true);
+  assert.equal(reloaded.element("end").disabled, true);
+
+  reloaded.element("sendAndEnd").click();
+  const retryRequest = reloaded.postedToFrame.at(-1);
+  assert.equal(typeof retryRequest.snapshot_request_id, "string");
+  assert.equal(reloaded.element("sendAndEnd").disabled, true);
+  reloaded.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "uid=2 retry",
+    snapshot_request_id: retryRequest.snapshot_request_id,
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 2);
+  assert.deepEqual(
+    posts.map((post) => post.body.prompts.map((prompt) => prompt.prompt)),
+    [["Terminal batch"], ["Terminal batch"]],
+  );
+  assert.equal(posts[1].body.domSnapshot, "uid=2 retry");
+  assert.equal(posts[1].body.endSession, true);
+  assert.equal(reloaded.queued().length, 0);
+  assert.equal(reloaded.element("sendAndEnd").disabled, true);
+});
+
+test("Send & End locks the artifact without closing an open annotation draft before delivery", async () => {
+  const prompt = { uid: "", prompt: "Already queued", selector: "h1", tag: "element", text: "Heading" };
+  const chrome = await createChromeHarness({
+    storedQueue: [prompt],
+    fetchImpl: async (url) => {
+      if (!String(url).endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({ rejected: [{ reason: "not-found" }] }),
+      };
+    },
+  });
+  const disableMessagesBefore = chrome.postedToFrame.filter(
+    (message) => message.type === "lavish:setAnnotationMode" && message.enabled === false,
+  ).length;
+
+  chrome.element("sendAndEnd").click();
+
+  assert.equal(chrome.frame.inert, true, "the artifact is interaction-locked while the terminal send owns it");
+  assert.equal(
+    chrome.postedToFrame.filter((message) => message.type === "lavish:setAnnotationMode" && message.enabled === false)
+      .length,
+    disableMessagesBefore,
+    "reserving Send & End must not tell the SDK to close its live annotation card",
+  );
+
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.frame.inert, false, "an actionable rejection restores the untouched artifact draft");
+});
+
+test("reload during terminal preparation cannot restore an incomplete terminal batch", async () => {
+  const storage = new Map();
+  let finishPreparation = () => {};
+  const preparation = new Promise((resolve) => {
+    finishPreparation = () => resolve({ ok: true, json: async () => ({ warnings: [] }) });
+  });
+  const chrome = await createChromeHarness({
+    storage,
+    storedQueue: [{ uid: "", prompt: "Already queued", selector: "h1", tag: "element", text: "Heading" }],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/layout-warnings/queue")) return preparation;
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  chrome.element("warningsQueueButton").click();
+  chrome.element("sendAndEnd").click();
+
+  assert.equal(
+    storage.has("lavish-axi:terminal:abc"),
+    false,
+    "a terminal reservation is not durable until all in-flight preparation joins the batch",
+  );
+  const reloaded = await createChromeHarness({ storage });
+  assert.equal(reloaded.element("send").disabled, false);
+  assert.equal(reloaded.element("sendAndEnd").disabled, false);
+  assert.equal(reloaded.element("chatInput").disabled, false);
+
+  finishPreparation();
+});
+
+test("reload restores a completed terminal reservation after its prompt was delivered elsewhere", async () => {
+  const storage = new Map();
+  let finishOrdinarySend = () => {};
+  const ordinarySend = new Promise((resolve) => {
+    finishOrdinarySend = () => resolve({ ok: true });
+  });
+  let originalEndAttempts = 0;
+  const chrome = await createChromeHarness({
+    storage,
+    storedQueue: [{ uid: "", prompt: "Deliver then end", selector: "h1", tag: "element", text: "Heading" }],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) return ordinarySend;
+      if (String(url).endsWith("/end")) {
+        originalEndAttempts += 1;
+        return new Promise(() => {});
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("ordinary snapshot");
+  await flushPromises();
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("terminal snapshot");
+  await flushPromises();
+
+  finishOrdinarySend();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(storage.get("lavish-axi:terminal:abc"), "true");
+  assert.equal(originalEndAttempts, 1);
+
+  const reloadedRequests = [];
+  const reloaded = await createChromeHarness({
+    storage,
+    fetchImpl: async (url, init = {}) => {
+      reloadedRequests.push({ url: String(url), body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  assert.equal(reloaded.queued().length, 0);
+  assert.equal(reloaded.element("send").disabled, true);
+  assert.equal(reloaded.element("sendAndEnd").disabled, false);
+
+  reloaded.element("sendAndEnd").click();
+  reloaded.sendSnapshot("retry snapshot");
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(reloadedRequests, [{ url: "/api/abc/end", body: null }]);
+  assert.equal(storage.has("lavish-axi:terminal:abc"), false);
+  assert.equal(reloaded.element("sendAndEnd").disabled, true);
+});
+
+test("a recoverable terminal layout conflict restores ordinary review controls", async () => {
+  const prompt = {
+    uid: "",
+    prompt: "Fix the stale layout issue",
+    selector: "",
+    tag: "layout-warnings",
+    text: "Layout issue: 1 selected",
+    target: { type: "layout-warnings", artifact_revision: 1, warnings: [{ id: "w1" }] },
+  };
+  const chrome = await createChromeHarness({
+    storedQueue: [prompt],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ warnings: [warningPayload({ status: "recurring", status_label: "Still present" })] }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+
+  assert.deepEqual(publicQueued(chrome), [prompt]);
+  assert.equal(chrome.element("send").disabled, false);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.equal(chrome.element("annotation").disabled, false);
+  assert.equal(chrome.element("chatInput").disabled, false);
+  assert.equal(chrome.element("end").disabled, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /layout issue selection changed/i);
+});
+
+test("an actionable terminal attachment rejection restores editable review controls", async () => {
+  const prompt = {
+    uid: "",
+    prompt: "Review this image",
+    selector: "",
+    tag: "message",
+    text: "Freeform message",
+    attachments: [{ id: "missing.png", name: "missing.png" }],
+  };
+  const chrome = await createChromeHarness({
+    storedQueue: [prompt],
+    fetchImpl: async (url) => {
+      if (!String(url).endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({ rejected: [{ reason: "not-found" }] }),
+      };
+    },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(publicQueued(chrome), [prompt]);
+  assert.equal(chrome.element("send").disabled, false);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.equal(chrome.element("annotation").disabled, false);
+  assert.equal(chrome.element("chatInput").disabled, false);
+  assert.equal(chrome.element("end").disabled, false);
+  assert.match(chrome.element("sendHint").textContent, /no longer available/i);
+});
+
+test("a transient terminal failure names Send & End as the retry action", async () => {
+  const chrome = await createChromeHarness({
+    storedQueue: [{ uid: "", prompt: "Final feedback", selector: "", tag: "message", text: "Freeform message" }],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) throw new Error("network unavailable");
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.element("send").disabled, true);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.match(chrome.element("sendHint").textContent, /click Send & End to retry the same batch/i);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /click Send to Agent/i);
+});
+
+test("an older successful send preserves newer terminal retry guidance", async () => {
+  let releaseFirstPost = () => {};
+  const firstPost = new Promise((resolve) => {
+    releaseFirstPost = () => resolve({ ok: true });
+  });
+  let promptPostCount = 0;
+  let chrome;
+  chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (!String(url).endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      promptPostCount += 1;
+      if (promptPostCount === 1) {
+        chrome.element("chatInput").value = "Terminal batch";
+        chrome.element("sendAndEnd").click();
+        chrome.sendSnapshot("terminal snapshot");
+        return firstPost;
+      }
+      throw new Error("terminal network unavailable");
+    },
+  });
+
+  chrome.element("chatInput").value = "Ordinary batch";
+  chrome.element("send").click();
+  chrome.sendSnapshot("ordinary snapshot");
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(promptPostCount, 2);
+  assert.match(chrome.element("sendHint").textContent, /click Send & End to retry the same batch/i);
+  releaseFirstPost();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /click Send & End to retry the same batch/i);
+});
+
+test("an older late Send failure preserves newer terminal retry guidance", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    storedQueue: [{ uid: "", prompt: "Shared batch", selector: "h1", tag: "element", text: "Heading" }],
+    fetchImpl: async (url, init = {}) => {
+      if (!String(url).endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      posts.push(JSON.parse(init.body));
+      throw new Error("network unavailable");
+    },
+  });
+
+  chrome.element("send").click();
+  const ordinaryRequest = chrome.postedToFrame.at(-1);
+  chrome.element("sendAndEnd").click();
+  const terminalRequest = chrome.postedToFrame.at(-1);
+
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "terminal snapshot",
+    snapshot_request_id: terminalRequest.snapshot_request_id,
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].endSession, true);
+  assert.match(chrome.element("sendHint").textContent, /click Send & End to retry the same batch/i);
+
+  chrome.sendFrameMessage({
+    type: "lavish:snapshot",
+    snapshot: "older ordinary snapshot",
+    snapshot_request_id: ordinaryRequest.snapshot_request_id,
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].endSession, undefined);
+  assert.equal(chrome.element("send").disabled, true);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.match(chrome.element("sendHint").textContent, /click Send & End to retry the same batch/i);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /click Send to Agent to retry/i);
+});
+
+test("a failed timeout fallback keeps the queue and a timely retry sends it once", async () => {
+  let promptPostAttempts = 0;
+  const chrome = await createChromeHarness({
+    storedQueue: [{ uid: "", prompt: "Retry me", selector: "", tag: "message", text: "Freeform message" }],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts") && ++promptPostAttempts === 1) throw new Error("network unavailable");
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("send").click();
+  chrome.runTimers(5000);
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.match(chrome.element("sendHint").textContent, /feedback is still queued/i);
+  assert.match(chrome.element("sendHint").textContent, /click Send to Agent to retry/i);
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Retry me"],
+  );
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 retry");
+  await flushPromises();
+  await flushPromises();
+  chrome.runTimers(5000);
+  await flushPromises();
+
+  assert.equal(promptPostAttempts, 2, "the timely snapshot cancels its fallback timer");
+  assert.equal(chrome.queued().length, 0);
+});
 
 // One whole begin-load attempt that fails: the request plus both in-call transport retries.
 async function exhaustOneBeginLoadAttempt(chrome) {
@@ -655,8 +1899,8 @@ test("chrome client replaces queued prompts with the same internal key", async (
     chrome.queued().map((prompt) => prompt.prompt),
     ["Use plan B", "Apply dark mode"],
   );
-  assert.match(chrome.element("annotationPills").innerHTML, /Use plan B/);
-  assert.doesNotMatch(chrome.element("annotationPills").innerHTML, /Use plan A/);
+  assert.match(chrome.element("queuedLog").innerHTML, /Use plan B/);
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /Use plan A/);
 });
 
 test("chrome client shows semantic table coordinates before positional selector", async () => {
@@ -679,8 +1923,8 @@ test("chrome client shows semantic table coordinates before positional selector"
     },
   });
 
-  assert.match(chrome.element("annotationPills").innerHTML, /Media &amp; Apple Music → Database evidence/);
-  assert.match(chrome.element("annotationPills").innerHTML, /tr:nth-of-type\(7\)/);
+  assert.match(chrome.element("queuedLog").innerHTML, /Media &amp; Apple Music → Database evidence/);
+  assert.match(chrome.element("queuedLog").innerHTML, /tr:nth-of-type\(7\)/);
 });
 
 test("chrome client falls back to the locator when a table cell has no row or column name", async () => {
@@ -697,7 +1941,7 @@ test("chrome client falls back to the locator when a table cell has no row or co
     },
   });
 
-  const html = chrome.element("annotationPills").innerHTML;
+  const html = chrome.element("queuedLog").innerHTML;
   assert.match(html, /tr:nth-of-type\(7\)/);
   assert.doesNotMatch(html, /Locator/);
 });
@@ -890,7 +2134,7 @@ test("attachment rejection copy applies to annotations and Conversation messages
 
   chrome.element("chatInput").value = "Look at these";
   chrome.element("send").click();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   await flushPromises();
 
@@ -1389,7 +2633,7 @@ test("Conversation labels an image-only queued prompt as an image message", asyn
 
   chrome.element("send").click();
 
-  assert.match(chrome.element("annotationPills").innerHTML, /Image message/);
+  assert.match(chrome.element("queuedLog").innerHTML, /Image message/);
 });
 
 test("Conversation drop partial-accepts images and lets the rejected chip be removed", async () => {
@@ -1450,7 +2694,7 @@ test("queued annotation prompts still deliver while a composer chip uploads", as
   // The chip gate must not have swallowed the send: the chrome asked the frame
   // for the snapshot that starts the actual submission.
   assert.ok(chrome.postedToFrame.some((m) => m.type === "lavish:requestSnapshot"));
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   await flushPromises();
 
@@ -1483,7 +2727,7 @@ test("Send & End with a failed composer chip delivers prompts but holds the end"
   chrome.element("sendAndEnd").click();
   assert.match(chrome.element("chatAttachmentNotice").textContent, /retry or remove/i);
   assert.ok(chrome.postedToFrame.some((m) => m.type === "lavish:requestSnapshot"));
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   await flushPromises();
 
@@ -1822,6 +3066,400 @@ test("queueing a selected subset produces exactly one ordinary prompt with only 
   assert.equal(chrome.element("warningsSelected").textContent, "None selected");
 });
 
+test("Send & End waits for layout feedback preparation already in flight", async () => {
+  const posts = [];
+  let finishPreparation = () => {};
+  const preparation = new Promise((resolve) => {
+    finishPreparation = () =>
+      resolve({
+        ok: true,
+        json: async () => ({
+          warnings: [],
+          prompt: {
+            prompt: "Fix the selected layout issue",
+            text: "Layout issue: 1 selected",
+            target: { type: "layout-warnings", artifact_revision: 1, warnings: [{ id: "w1" }] },
+          },
+        }),
+      });
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (String(url).endsWith("/layout-warnings/queue")) return preparation;
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  chrome.element("warningsQueueButton").click();
+  chrome.element("sendAndEnd").click();
+
+  assert.equal(
+    chrome.postedToFrame.some((message) => message.type === "lavish:requestSnapshot"),
+    false,
+  );
+  assert.equal(chrome.element("sendAndEnd").disabled, true);
+
+  finishPreparation();
+  await flushPromises();
+  await flushPromises();
+  chrome.sendSnapshot("layout snapshot");
+  await flushPromises();
+
+  const promptPost = posts.find((post) => String(post.url).endsWith("/prompts"));
+  assert.equal(promptPost.body.endSession, true);
+  assert.equal(promptPost.body.prompts.length, 1);
+  assert.equal(promptPost.body.prompts[0].tag, "layout-warnings");
+});
+
+test("a failed terminal layout preparation stays visible with an empty queue", async () => {
+  let failPreparation = () => {};
+  const preparation = new Promise((_, reject) => {
+    failPreparation = () => reject(new Error("preparation unavailable"));
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/layout-warnings/queue")) return preparation;
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  chrome.element("warningsQueueButton").click();
+  chrome.element("sendAndEnd").click();
+  failPreparation();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /still queued/i);
+  assert.equal(chrome.element("send").disabled, false);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.equal(chrome.element("annotation").disabled, false);
+  assert.equal(chrome.element("end").disabled, false);
+});
+
+test("an empty Send preserves layout preparation failure guidance", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/layout-warnings/queue")) return { ok: false, status: 500 };
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  await chrome.element("warningsQueueButton").onclick();
+  await flushPromises();
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+
+  chrome.element("send").click();
+  chrome.runTimers(2600);
+
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /write a message or annotate/i);
+});
+
+test("a terminal preparation timeout preserves another preparation type's failure", async () => {
+  let attempts = 0;
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (!String(url).endsWith("/layout-warnings/queue")) return { ok: true, json: async () => ({}) };
+      attempts += 1;
+      if (attempts === 1) return { ok: false, status: 500 };
+      return new Promise(() => {});
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  await chrome.element("warningsQueueButton").onclick();
+  await flushPromises();
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+
+  chrome.element("warningsQueueButton").click();
+  chrome.element("sendAndEnd").click();
+  chrome.runTimers(5000);
+  await flushPromises();
+
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /finish preparing all feedback/i);
+});
+
+test("an unrelated successful send preserves layout preparation failure guidance", async () => {
+  let failPreparation = () => {};
+  const preparation = new Promise((_, reject) => {
+    failPreparation = () => reject(new Error("preparation unavailable"));
+  });
+  const chrome = await createChromeHarness({
+    storedQueue: [{ uid: "", prompt: "Queued separately", selector: "h1", tag: "element", text: "Heading" }],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/layout-warnings/queue")) return preparation;
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  chrome.element("warningsQueueButton").click();
+  failPreparation();
+  await flushPromises();
+  await flushPromises();
+
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+  chrome.element("send").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+});
+
+test("removing the final unrelated prompt preserves layout preparation failure guidance", async () => {
+  const chrome = await createChromeHarness({
+    storedQueue: [{ uid: "", prompt: "Queued separately", selector: "h1", tag: "element", text: "Heading" }],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/layout-warnings/queue")) return { ok: false, status: 500 };
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  await chrome.element("warningsQueueButton").onclick();
+  await flushPromises();
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+
+  const [removeButton] = chrome.element("queuedLog").querySelectorAll(".queued-remove");
+  assert.ok(removeButton, "the queued prompt exposes its removal control");
+  removeButton.click({ stopPropagation() {} });
+
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+});
+
+test("an older failed send cannot overwrite a newer layout preparation failure", async () => {
+  let rejectSend = () => {};
+  const send = new Promise((_, reject) => {
+    rejectSend = () => reject(new Error("network unavailable"));
+  });
+  const chrome = await createChromeHarness({
+    storedQueue: [{ uid: "", prompt: "Already sending", selector: "h1", tag: "element", text: "Heading" }],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) return send;
+      if (String(url).endsWith("/layout-warnings/queue")) return { ok: false, status: 500 };
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("older snapshot");
+  await flushPromises();
+
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+  await chrome.element("warningsQueueButton").onclick();
+  await flushPromises();
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+
+  rejectSend();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /click Send to Agent to retry/i);
+});
+
+test("a successful retry of the failed preparation clears its stale error", async () => {
+  let attempts = 0;
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (!String(url).endsWith("/layout-warnings/queue")) return { ok: true, json: async () => ({}) };
+      attempts += 1;
+      if (attempts === 1) return { ok: false, status: 500, json: async () => ({}) };
+      return {
+        ok: true,
+        json: async () => ({
+          warnings: [],
+          prompt: {
+            prompt: "Fix the selected layout issue",
+            text: "Layout issue: 1 selected",
+            target: { type: "layout-warnings", artifact_revision: 1, warnings: [{ id: "w1" }] },
+          },
+        }),
+      };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  await chrome.element("warningsQueueButton").onclick();
+  await flushPromises();
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+
+  await chrome.element("warningsQueueButton").onclick();
+  await flushPromises();
+
+  assert.equal(chrome.queued().length, 1);
+  assert.equal(chrome.element("sendHint").hidden, true);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), false);
+});
+
+test("a stalled unrelated send cannot overwrite layout preparation failure guidance", async () => {
+  let failPreparation = () => {};
+  const preparation = new Promise((_, reject) => {
+    failPreparation = () => reject(new Error("preparation unavailable"));
+  });
+  let finishSend = () => {};
+  const send = new Promise((resolve) => {
+    finishSend = () => resolve({ ok: true, json: async () => ({}) });
+  });
+  const chrome = await createChromeHarness({
+    storedQueue: [{ uid: "", prompt: "Queued separately", selector: "h1", tag: "element", text: "Heading" }],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/layout-warnings/queue")) return preparation;
+      if (String(url).endsWith("/prompts")) return send;
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+
+  chrome.element("warningsQueueButton").click();
+  failPreparation();
+  await flushPromises();
+  await flushPromises();
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  chrome.runTimers(10_000);
+
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /still trying to send/i);
+
+  finishSend();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /could not prepare the selected layout fixes/i);
+});
+
+test("Send & End releases after a five-second feedback preparation timeout", async () => {
+  let finishPreparation = () => {};
+  const preparation = new Promise((resolve) => {
+    finishPreparation = () =>
+      resolve({
+        ok: true,
+        json: async () => ({
+          warnings: [],
+          prompt: {
+            prompt: "Late layout feedback",
+            text: "Layout issue: 1 selected",
+            target: { type: "layout-warnings", artifact_revision: 1, warnings: [{ id: "w1" }] },
+          },
+        }),
+      });
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/layout-warnings/queue")) return preparation;
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+  chrome.element("chatInput").value = "Already queued";
+
+  chrome.element("warningsQueueButton").click();
+  chrome.element("sendAndEnd").click();
+  chrome.runTimers(5000);
+  await flushPromises();
+
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Already queued"],
+  );
+  assert.equal(chrome.element("send").disabled, false);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.equal(chrome.element("annotation").disabled, false);
+  assert.equal(chrome.element("end").disabled, false);
+  assert.equal(chrome.element("sendHint").classList.contains("persistent"), true);
+  assert.match(chrome.element("sendHint").textContent, /within 5 seconds/i);
+  assert.equal(
+    chrome.postedToFrame.some((message) => message.type === "lavish:requestSnapshot"),
+    false,
+  );
+
+  finishPreparation();
+  await flushPromises();
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Already queued"],
+    "feedback that completed after the timeout is not claimed as queued",
+  );
+});
+
 test("a stale queued layout prompt remains available for user re-decision", async () => {
   const posts = [];
   const chrome = await createChromeHarness({
@@ -1859,12 +3497,136 @@ test("a stale queued layout prompt remains available for user re-decision", asyn
   row.children[0].checked = true;
   row.children[0].dispatch("change");
   await chrome.element("warningsQueueButton").onclick();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "" });
+  chrome.element("send").click();
+  chrome.sendSnapshot("");
   await flushPromises();
 
   assert.ok(posts.some((post) => post.url === "/api/abc/prompts"));
   assert.equal(chrome.queued().length, 1);
   assert.equal(chrome.warningRows()[0].children[1].children[2].children[1].textContent, "Queued for send");
+});
+
+for (const action of ["send", "sendAndEnd"]) {
+  test(`${action} preserves only the stale selection when a newer selection shares its warning id`, async () => {
+    const selection = (id, revision) => ({
+      prompt_id: id,
+      tag: "layout-warnings",
+      prompt: "Fix this layout issue",
+      target: { type: "layout-warnings", artifact_revision: revision, warnings: [{ id: "w1" }] },
+    });
+    const stale = selection("old", 1);
+    const current = selection("current", 2);
+    const note = { tag: "message", prompt_id: "note", prompt: "Keep the chart" };
+    const posts = [];
+    const storage = new Map();
+    const fetchImpl = async (url, init) => {
+      if (!url.endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      posts.push(JSON.parse(init.body));
+      if (posts.length > 1) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ status: "conflict", rejected_prompt_ids: ["old"], warning_ids: ["w1"] }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          status: "queued",
+          rejected_prompt_ids: ["old"],
+          rejected_warning_ids: ["w1"],
+          warnings: [warningPayload({ status: "queued", selectable: false })],
+          chat: [note, current].map((p) => chatEntryForPrompt(p, "2026-10-01T00:00:00.000Z")),
+          chat_revision: 2,
+        }),
+      };
+    };
+    const chrome = await createChromeHarness({ storage, storedQueue: [stale, note, current], fetchImpl });
+    chrome.element(action).click();
+    chrome.sendSnapshot("");
+    await flushPromises();
+
+    assert.equal(Boolean(posts[0].endSession), action === "sendAndEnd");
+    assert.deepEqual(
+      chrome.queued().map((prompt) => prompt.prompt_id),
+      ["old"],
+    );
+    assert.match(chrome.element("queuedLog").innerHTML, /Stale/);
+    assert.match(chrome.element("sendHint").textContent, /other feedback was sent/i);
+    if (action === "sendAndEnd") assert.match(chrome.element("sendHint").textContent, /session remains open/i);
+    assert.equal(storage.has("lavish-axi:terminal:abc"), false);
+    assert.equal(chrome.element("chatInput").disabled, false);
+    assert.equal(chrome.element("sendAndEnd").disabled, false);
+
+    const reloaded = await createChromeHarness({ storage, fetchImpl });
+    assert.match(reloaded.element("queuedLog").innerHTML, /Stale/);
+    reloaded.element("send").click();
+    reloaded.sendSnapshot("");
+    await flushPromises();
+    assert.deepEqual(posts[1].prompts, [stale], "retry sends no accepted notes or browser-only flags");
+    assert.match(reloaded.element("queuedLog").innerHTML, /Stale/);
+    assert.match(reloaded.element("sendHint").textContent, /layout issue selection changed/i);
+
+    queueHeadingNote(chrome, "New feedback");
+    const [remove] = chrome.element("queuedLog").querySelectorAll(".queued-remove");
+    remove.click({ stopPropagation() {} });
+    assert.equal(chrome.element("sendHint").hidden, true);
+    assert.deepEqual(
+      chrome.queued().map((p) => p.prompt),
+      ["New feedback"],
+    );
+  });
+}
+
+test("a truncated partial Send & End reply can be retried without losing the stale selection", async () => {
+  const stale = {
+    prompt_id: "old",
+    tag: "layout-warnings",
+    prompt: "Fix the layout",
+    target: { type: "layout-warnings", artifact_revision: 1, warnings: [{ id: "w1" }] },
+  };
+  const note = { tag: "message", prompt_id: "note", prompt: "Keep the chart" };
+  const posts = [];
+  const chrome = await createChromeHarness({
+    storedQueue: [stale, note],
+    fetchImpl: async (url, init) => {
+      if (!url.endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      posts.push(JSON.parse(init.body));
+      if (posts.length === 1) return { ok: true, json: async () => JSON.parse("{") };
+      // Only the layout selection is still outstanding on the server.
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({
+          status: "conflict",
+          warning_ids: ["w1"],
+          rejected_prompt_ids: ["old"],
+          chat: [chatEntryForPrompt(note, "2026-10-01T00:00:00.000Z")],
+          chat_revision: 1,
+        }),
+      };
+    },
+  });
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((p) => p.prompt_id),
+    ["old", "note"],
+  );
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.match(chrome.element("sendHint").textContent, /retry the same batch/i);
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  assert.deepEqual(posts[1], posts[0]);
+  assert.deepEqual(
+    chrome.queued().map((p) => p.prompt_id),
+    ["old"],
+  );
+  assert.match(chrome.element("queuedLog").innerHTML, /Stale/);
+  assert.equal(chrome.element("chatInput").disabled, false);
 });
 
 test("dismissing a warning asks the server and never clears it locally on failure", async () => {
@@ -2356,6 +4118,45 @@ test("chrome client registers message listener before loading the artifact ifram
   assert.equal(chrome.srcLoads[0].hadMessageListener, true);
 });
 
+// The embedded load token in a freshly served chrome page may already be retired: the previous tab's
+// begin-load is what issued it. Navigating to it first commits the 409 "no longer current" page, and
+// Chrome can then drop the begin-load's navigation, leaving the review stuck on that page (#451).
+test("a fresh open navigates the artifact frame only to the begin-load's token", async () => {
+  const chrome = await createChromeHarness({
+    artifactSrc: "/artifact/abc/index.html",
+    sessionData: { ...defaultSessionData, initialArtifactRevision: 4, initialArtifactLoadToken: "retired-load" },
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(chrome.artifactBeginRequests.length, 1);
+  assert.deepEqual(
+    chrome.srcLoads.map((load) => load.src),
+    ["/artifact/abc/index.html?artifact_revision=1&artifact_load_token=harness-load-1"],
+  );
+});
+
+test("a superseded first load still shows the embedded artifact", async () => {
+  const chrome = await createChromeHarness({
+    artifactSrc: "/artifact/abc/index.html",
+    sessionData: {
+      ...defaultSessionData,
+      chromeLoadToken: "old-handoff",
+      initialArtifactRevision: 4,
+      initialArtifactLoadToken: "live-load",
+    },
+    beginLoadResponses: [{ ok: false, status: 409, json: async () => ({ status: "superseded" }) }],
+  });
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(
+    chrome.srcLoads.map((load) => load.src),
+    ["/artifact/abc/index.html?artifact_revision=4&artifact_load_token=live-load"],
+  );
+  assert.equal(chrome.element("handoffBanner").hidden, false);
+});
+
 test("the layout gate reveals after a completed pass with no findings", async () => {
   const { posts, fetchImpl } = diagnosticsHarness([[]]);
   const chrome = await createChromeHarness({ fetchImpl });
@@ -2635,6 +4436,50 @@ test("a load that asks for the artifact again gets the whole recovery backoff ag
   assert.match(String(chrome.element("layoutGateTitle").innerHTML), /Checking layout/);
 });
 
+test("empty Send names this tab's queue without importing another window's answers", async () => {
+  const firstStorage = new Map();
+  const secondStorage = new Map();
+  const postedBodies = [];
+  const fetchImpl = async (url, init) => {
+    if (String(url).endsWith("/prompts")) postedBodies.push(JSON.parse(init.body));
+    return { ok: true, json: async () => ({}) };
+  };
+  const first = await createChromeHarness({ storage: firstStorage, fetchImpl });
+  first.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Keep my answer", selector: "#answer", tag: "input", text: "Answer" },
+  });
+  const savedQueue = firstStorage.get("lavish-axi:queued:abc");
+  const second = await createChromeHarness({
+    storage: secondStorage,
+    fetchImpl,
+    artifactSrc: "/artifact/abc/index.html",
+    sessionData: { ...defaultSessionData, chromeLoadToken: "old-handoff" },
+    beginLoadResponses: [{ ok: false, status: 409, json: async () => ({ status: "superseded" }) }],
+  });
+
+  second.element("send").click();
+  await flushPromises();
+  assert.equal(second.element("sendHint").hidden, false);
+  assert.equal(second.element("sendHint").textContent, `Nothing queued in this tab. ${UNSENT_OWNERSHIP_COPY}`);
+  assert.equal(second.element("layoutGateCopy").textContent, UNSENT_OWNERSHIP_COPY);
+  assert.equal(second.queued().length, 0);
+  assert.equal(first.queued().length, 1);
+  assert.equal(firstStorage.get("lavish-axi:queued:abc"), savedQueue);
+  assert.equal(second.reloadCount(), 0, "empty Send never takes over");
+
+  second.element("handoffTakeover").click();
+  assert.equal(second.reloadCount(), 1);
+  // Model the explicit reload in B with B's storage, not A's. The warning is mitigation,
+  // not draft migration; only reloading A with its own storage recovers its queued answer.
+  const takenOver = await createChromeHarness({ storage: secondStorage, fetchImpl });
+  const originalReloaded = await createChromeHarness({ storage: firstStorage, fetchImpl });
+  assert.equal(takenOver.queued().length, 0);
+  assert.equal(originalReloaded.queued()[0].prompt, "Keep my answer");
+  assert.equal(firstStorage.get("lavish-axi:queued:abc"), savedQueue);
+  assert.equal(postedBodies.length, 0, "neither empty Send nor takeover submits another window's answers");
+});
+
 test("a superseded reviewer is not retried in the background", async () => {
   const chrome = await createChromeHarness({
     artifactSrc: "/artifact/abc/index.html",
@@ -2666,7 +4511,9 @@ test("a superseded first load names itself on the layout gate instead of holding
   assert.equal(chrome.element("artifact").src, "");
   assert.equal(chrome.element("layoutGateOverlay").hidden, false);
   assert.match(chrome.element("layoutGateTitle").textContent, /already open in another tab/);
+  assert.equal(chrome.element("layoutGateCopy").textContent, UNSENT_OWNERSHIP_COPY);
   assert.equal(chrome.element("layoutGateAction").textContent, "Take over here");
+  assert.equal(chrome.reloadCount(), 0, "the warning appears before any takeover");
   chrome.element("layoutGateAction").click();
   assert.equal(chrome.reloadCount(), 1);
   // Taking over is the user's action; nothing may retry in the background against the tab that
@@ -3996,12 +5843,13 @@ test("chrome client strips the internal queue key before posting prompts", async
   chrome.element("send").onclick();
   assert.equal(chrome.postedToFrame.at(-1).type, "lavish:requestSnapshot");
 
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
 
   assert.equal(posts.length, 1);
   assert.equal(posts[0].url, "/api/abc/prompts");
-  assert.deepEqual(posts[0].body, {
+  assertPromptIdentity(posts[0].body.prompts[0].prompt_id);
+  assert.deepEqual(publicPostedBody(posts[0].body), {
     prompts: [{ prompt: "Use plan B", selector: "input#plan-b", tag: "choice", text: "Plan B" }],
     domSnapshot: "uid=1 body",
   });
@@ -4025,7 +5873,7 @@ test("chrome client sends queued prompts while the agent is working", async () =
   chrome.element("send").onclick();
   assert.equal(chrome.postedToFrame.at(-1).type, "lavish:requestSnapshot");
 
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
 
   const submitted = posts.filter((post) => post.url === "/api/abc/prompts");
@@ -4058,7 +5906,7 @@ test("a send acknowledgement does not finish the round before late feedback deli
     prompt: { prompt: "Late feedback matters", selector: "h1", tag: "message", text: "Late feedback matters" },
   });
   chrome.element("send").onclick();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
 
   // The transport has not acknowledged the send yet, so there is no round completion to observe.
@@ -4091,7 +5939,7 @@ test("send controls stay enabled while the agent works and lock only once the se
     prompt: { prompt: "Ship this", selector: "button#ship", tag: "choice", text: "Ship" },
   });
   chrome.element("sendAndEnd").onclick();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   await flushPromises();
 
@@ -4115,7 +5963,7 @@ test("chrome send and end carries the end intent with queued prompts", async () 
   chrome.element("sendAndEnd").onclick();
   assert.equal(chrome.postedToFrame.at(-1).type, "lavish:requestSnapshot");
 
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   await flushPromises();
 
@@ -4123,7 +5971,8 @@ test("chrome send and end carries the end intent with queued prompts", async () 
     posts.map((post) => post.url),
     ["/api/abc/prompts"],
   );
-  assert.deepEqual(posts[0].body, {
+  assertPromptIdentity(posts[0].body.prompts[0].prompt_id);
+  assert.deepEqual(publicPostedBody(posts[0].body), {
     prompts: [{ prompt: "Ship this", selector: "button#ship", tag: "choice", text: "Ship" }],
     domSnapshot: "uid=1 body",
     endSession: true,
@@ -4148,8 +5997,110 @@ test("chrome send and end with an empty composer nudges instead of ending", asyn
   assert.equal(posts.length, 0);
   assert.equal(chrome.postedToFrame.length, 0);
   assert.equal(chrome.element("sendHint").hidden, false);
+  assert.match(chrome.element("sendHint").textContent, /End session/);
   assert.equal(chrome.element("chatInput").focused, true);
   assert.equal(chrome.element("chatInput").disabled, false);
+});
+
+test("chrome send and end nudges toward End session when preparation leaves the queue empty", async () => {
+  const posts = [];
+  let finishPreparation = () => {};
+  const preparation = new Promise((resolve) => {
+    finishPreparation = () => resolve({ ok: true, json: async () => ({ warnings: [] }) });
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (String(url).endsWith("/layout-warnings/queue")) return preparation;
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.eventSource().listeners.get("layout-warnings")({
+    data: JSON.stringify({ warnings: [warningPayload()] }),
+  });
+  const [row] = chrome.warningRows();
+  row.children[0].checked = true;
+  row.children[0].dispatch("change");
+  chrome.element("sendHint").hidden = true;
+
+  chrome.element("warningsQueueButton").click();
+  chrome.element("sendAndEnd").click();
+  finishPreparation();
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(
+    posts.some((post) => String(post.url).endsWith("/prompts")),
+    false,
+  );
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.match(chrome.element("sendHint").textContent, /End session/);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+});
+
+test("an oversized terminal snapshot retries once without optional DOM context", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    storedQueue: [{ uid: "", prompt: "Final answer", selector: "h1", tag: "element", text: "Heading" }],
+    fetchImpl: async (url, init = {}) => {
+      if (!String(url).endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      posts.push(JSON.parse(init.body));
+      if (posts.length === 1) return { ok: false, status: 413, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("x".repeat(200));
+  await flushPromises();
+  await flushPromises();
+
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].domSnapshot.length, 200);
+  assert.equal(posts[1].domSnapshot, "");
+  assert.equal(posts[1].endSession, true);
+  assert.equal(chrome.queued().length, 0);
+});
+
+test("a terminal 413 without snapshot releases the review for editing", async () => {
+  const prompt = { uid: "", prompt: "Too much feedback", selector: "h1", tag: "element", text: "Heading" };
+  const chrome = await createChromeHarness({
+    storedQueue: [prompt],
+    fetchImpl: async (url) => {
+      if (!String(url).endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      return { ok: false, status: 413, json: async () => ({}) };
+    },
+  });
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(publicQueued(chrome), [prompt]);
+  assert.equal(chrome.element("send").disabled, false);
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.equal(chrome.element("annotation").disabled, false);
+  assert.equal(chrome.element("chatInput").disabled, false);
+  assert.equal(chrome.element("end").disabled, false);
+  assert.match(chrome.element("sendHint").textContent, /too large/i);
+});
+
+test("chrome send with an empty composer shows a visible hint", async () => {
+  const chrome = await createChromeHarness();
+  chrome.element("sendHint").hidden = true;
+
+  chrome.element("send").click();
+
+  assert.equal(chrome.element("sendHint").hidden, false);
+  assert.equal(chrome.element("sendHint").textContent, `Nothing queued in this tab. ${UNSENT_OWNERSHIP_COPY}`);
+  assert.doesNotMatch(chrome.element("sendHint").textContent, /End session/);
+  assert.equal(chrome.element("chatInput").focused, true);
+  assert.equal(chrome.postedToFrame.length, 0);
+  chrome.runTimers(2600);
+  assert.equal(chrome.element("sendHint").hidden, false, "the ownership message outlasts the short hint hold");
+  chrome.runTimers(9000);
+  assert.equal(chrome.element("sendHint").hidden, true);
 });
 
 test("chrome send and end during an in-flight submit still ends after the submit drains the queue", async () => {
@@ -4171,12 +6122,12 @@ test("chrome send and end during an in-flight submit still ends after the submit
     prompt: { prompt: "Ship this", selector: "button#ship", tag: "choice", text: "Ship" },
   });
   chrome.element("send").onclick();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   assert.equal(posts.length, 1);
 
   chrome.element("sendAndEnd").onclick();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   assert.equal(posts.length, 1);
 
@@ -4188,7 +6139,8 @@ test("chrome send and end during an in-flight submit still ends after the submit
     posts.map((post) => post.url),
     ["/api/abc/prompts", "/api/abc/end"],
   );
-  assert.deepEqual(posts[0].body, {
+  assertPromptIdentity(posts[0].body.prompts[0].prompt_id);
+  assert.deepEqual(publicPostedBody(posts[0].body), {
     prompts: [{ prompt: "Ship this", selector: "button#ship", tag: "choice", text: "Ship" }],
     domSnapshot: "uid=1 body",
   });
@@ -4260,7 +6212,7 @@ test("a queued Send refused because the session already ended marks the chrome r
     prompt: { prompt: "Too late", selector: "button#ship", tag: "choice", text: "Ship" },
   });
   chrome.element("send").onclick();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   await flushPromises();
 
@@ -4268,6 +6220,94 @@ test("a queued Send refused because the session already ended marks the chrome r
   assert.equal(chrome.element("endedOverlay").hidden, false);
   // The rejected batch is not silently lost - it stays queued rather than looking delivered.
   assert.equal(chrome.queued().length, 1);
+});
+
+for (const enabled of [true, false]) {
+  test(`the annotation switch reflects the artifact's initial mode (${enabled}) before and after frame load`, async () => {
+    for (const loadFirst of [true, false]) {
+      const chrome = await createChromeHarness();
+      if (loadFirst) chrome.frame.dispatch("load");
+      chrome.sendFrameMessage({
+        type: "lavish:annotationMode",
+        artifact_load_token: chrome.artifactLoadToken(),
+        enabled,
+      });
+      if (!loadFirst) chrome.frame.dispatch("load");
+      assert.equal(chrome.element("annotation")["aria-pressed"], String(enabled));
+      const mode = chrome.postedToFrame.filter((message) => message.type === "lavish:setAnnotationMode").at(-1);
+      assert.equal(mode.enabled, enabled);
+      chrome.element("annotation").click();
+      assert.equal(chrome.element("annotation")["aria-pressed"], String(!enabled));
+      assert.equal(chrome.postedToFrame.at(-1).enabled, !enabled);
+    }
+  });
+}
+
+test("page annotation defaults follow reloads until the reviewer uses the toolbar", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  await flushPromises();
+  const report = (enabled, token = chrome.artifactLoadToken()) =>
+    chrome.sendFrameMessage({ type: "lavish:annotationMode", artifact_load_token: token, enabled });
+  report(false);
+  assert.equal(chrome.element("annotation")["aria-pressed"], "false");
+  report(true);
+  assert.equal(chrome.element("annotation")["aria-pressed"], "false", "only the first report per load applies");
+  const oldToken = chrome.artifactLoadToken();
+  chrome.eventSource().listeners.get("reload")();
+  await flushPromises();
+  await flushPromises();
+  assert.notEqual(chrome.artifactLoadToken(), oldToken);
+  report(false, oldToken);
+  report(true);
+  assert.equal(chrome.element("annotation")["aria-pressed"], "true", "a new load reads its own default");
+  chrome.element("annotation").click();
+  chrome.eventSource().listeners.get("reload")();
+  await flushPromises();
+  await flushPromises();
+  chrome.frame.dispatch("load");
+  report(true);
+  assert.equal(chrome.element("annotation")["aria-pressed"], "false", "a toolbar choice survives a new page default");
+  assert.equal(chrome.postedToFrame.at(-1).enabled, false);
+});
+
+test("a late initial annotation report cannot undo a toolbar choice", async () => {
+  const chrome = await createChromeHarness();
+  chrome.element("annotation").click();
+  chrome.sendFrameMessage({
+    type: "lavish:annotationMode",
+    artifact_load_token: chrome.artifactLoadToken(),
+    enabled: true,
+  });
+  assert.equal(chrome.element("annotation")["aria-pressed"], "false");
+  assert.equal(chrome.postedToFrame.at(-1).enabled, false);
+});
+
+test("initial annotation reports reject stale tokens and non-boolean modes", async () => {
+  const chrome = await createChromeHarness();
+  const before = chrome.postedToFrame.length;
+  chrome.sendFrameMessage({ type: "lavish:annotationMode", artifact_load_token: "old-load", enabled: false });
+  chrome.sendFrameMessage({
+    type: "lavish:annotationMode",
+    artifact_load_token: chrome.artifactLoadToken(),
+    enabled: "off",
+  });
+  assert.equal(chrome.postedToFrame.length, before);
+  chrome.sendFrameMessage({
+    type: "lavish:annotationMode",
+    artifact_load_token: chrome.artifactLoadToken(),
+    enabled: false,
+  });
+  assert.equal(chrome.element("annotation")["aria-pressed"], "false");
+});
+
+test("an ended session never enables annotation from the page default", async () => {
+  const chrome = await createChromeHarness({ sessionData: { ...defaultSessionData, initialEnded: true } });
+  chrome.sendFrameMessage({
+    type: "lavish:annotationMode",
+    artifact_load_token: chrome.artifactLoadToken(),
+    enabled: true,
+  });
+  assert.equal(chrome.postedToFrame.at(-1).enabled, false);
 });
 
 test("Cmd/Ctrl+I toggles annotation mode from the chrome document, regardless of focus", async () => {
@@ -4378,6 +6418,63 @@ async function initializeInlineWhiteboard(chrome, token = "inline-channel") {
   await flushPromises();
   return whiteboard;
 }
+
+test("Send & End waits for whiteboard feedback preparation already in flight", async () => {
+  const posts = [];
+  let finishSceneSave = () => {};
+  const sceneSave = new Promise((resolve) => {
+    finishSceneSave = () => resolve({ ok: true, json: async () => ({}) });
+  });
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      if (String(url).includes("/whiteboard-channel") || String(url).includes("/mermaid-sources")) {
+        return whiteboardFetch(url);
+      }
+      if (String(url).endsWith("/whiteboard/0") && init.method === "PUT") return sceneSave;
+      if (String(url).endsWith("/whiteboard/0/feedback-files")) {
+        return {
+          ok: true,
+          json: async () => ({ scene_path: "/tmp/review.excalidraw", preview_path: "/tmp/review.png" }),
+        };
+      }
+      return { ok: true, json: async () => ({ whiteboard: null }) };
+    },
+  });
+  const whiteboard = await initializeInlineWhiteboard(chrome);
+
+  chrome.sendInlineWhiteboardMessage(whiteboard, {
+    type: "lavish-whiteboard:queueFeedback",
+    diagramIndex: 0,
+    channelId: "inline-channel",
+    note: "Keep this edit",
+    summaryLines: ["Moved node A"],
+    sourceHash: "hash",
+    scene: { elements: [], appState: {}, files: {} },
+    pngDataUrl: "data:image/png;base64,AA==",
+  });
+  await flushPromises();
+  chrome.element("sendAndEnd").click();
+
+  assert.equal(
+    chrome.postedToFrame.some((message) => message.type === "lavish:requestSnapshot"),
+    false,
+  );
+  assert.equal(chrome.element("sendAndEnd").disabled, true);
+
+  finishSceneSave();
+  await flushPromises();
+  await flushPromises();
+  chrome.sendSnapshot("whiteboard snapshot");
+  await flushPromises();
+
+  const promptPost = posts.find((post) => String(post.url).endsWith("/prompts"));
+  assert.equal(promptPost.body.endSession, true);
+  assert.equal(promptPost.body.prompts.length, 1);
+  assert.equal(promptPost.body.prompts[0].tag, "whiteboard");
+  assert.equal(whiteboard.posted.at(-1).type, "lavish-whiteboard:queueResult");
+  assert.equal(whiteboard.posted.at(-1).ok, true);
+});
 
 test("artifact relays cannot invoke whiteboard persistence", async () => {
   const calls = [];
@@ -4905,8 +7002,8 @@ test("chrome renders queued-prompt attachment thumbnails from the server endpoin
     type: "lavish:queuePrompt",
     prompt: { prompt: "", selector: "h1", tag: "annotation", text: "", attachments: [{ id, name: "mock.png" }] },
   });
-  const html = chrome.element("annotationPills").innerHTML;
-  assert.match(html, /pill-attachment/);
+  const html = chrome.element("queuedLog").innerHTML;
+  assert.match(html, /bubble-attachment/);
   assert.match(html, new RegExp("/api/abc/attachments/" + id));
   // An image-only annotation still shows a readable label.
   assert.match(html, /Image annotation/);
@@ -4914,7 +7011,7 @@ test("chrome renders queued-prompt attachment thumbnails from the server endpoin
 
 test("a queued prompt over the thumbnail limit shows the hidden images as a +N badge (W-A)", async () => {
   // LAVISH_AXI_MAX_ATTACHMENTS_PER_PROMPT is configurable, so a prompt can legitimately
-  // carry more images than the compact pill can show. The overflow must be counted, not
+  // carry more images than the compact bubble can show. The overflow must be counted, not
   // silently dropped - otherwise the queue looks like it lost the extra attachments.
   const chrome = await createChromeHarness();
   const attachments = Array.from({ length: 7 }, (_, i) => ({ id: String(i).repeat(64) + ".png", name: `i${i}.png` }));
@@ -4922,9 +7019,9 @@ test("a queued prompt over the thumbnail limit shows the hidden images as a +N b
     type: "lavish:queuePrompt",
     prompt: { prompt: "seven", selector: "h1", tag: "annotation", text: "", attachments },
   });
-  const html = chrome.element("annotationPills").innerHTML;
-  assert.equal(html.match(/class="pill-attachment"/g)?.length, 4, "the pill renders its four thumbnails");
-  assert.match(html, /class="pill-attachment-more"[^>]*>\+3</, "the other three are counted, not hidden");
+  const html = chrome.element("queuedLog").innerHTML;
+  assert.equal(html.match(/class="bubble-attachment"/g)?.length, 4, "the bubble renders its four thumbnails");
+  assert.match(html, /class="bubble-attachment-more"[^>]*>\+3</, "the other three are counted, not hidden");
   assert.match(html, /title="3 more images"/);
 });
 
@@ -4935,9 +7032,9 @@ test("a queued prompt at or under the thumbnail limit shows no +N badge (W-A)", 
     type: "lavish:queuePrompt",
     prompt: { prompt: "four", selector: "h1", tag: "annotation", text: "", attachments },
   });
-  const html = chrome.element("annotationPills").innerHTML;
-  assert.equal(html.match(/class="pill-attachment"/g)?.length, 4);
-  assert.doesNotMatch(html, /pill-attachment-more/);
+  const html = chrome.element("queuedLog").innerHTML;
+  assert.equal(html.match(/class="bubble-attachment"/g)?.length, 4);
+  assert.doesNotMatch(html, /bubble-attachment-more/);
 });
 
 test("the +N badge stays singular for a single hidden image (W-A)", async () => {
@@ -4947,7 +7044,7 @@ test("the +N badge stays singular for a single hidden image (W-A)", async () => 
     type: "lavish:queuePrompt",
     prompt: { prompt: "five", selector: "h1", tag: "annotation", text: "", attachments },
   });
-  assert.match(chrome.element("annotationPills").innerHTML, /title="1 more image"/);
+  assert.match(chrome.element("queuedLog").innerHTML, /title="1 more image"/);
 });
 
 test("chrome rejects an over-cap image before it hits the network", async () => {
@@ -4988,8 +7085,8 @@ test("a poisoned attachments array cannot wedge the queue or the tab (E5)", asyn
     prompt: { prompt: "poison", selector: "h1", tag: "annotation", text: "", attachments: [null] },
   });
 
-  assert.deepEqual(chrome.queued(), [{ prompt: "poison", selector: "h1", tag: "annotation", text: "" }]);
-  assert.doesNotMatch(chrome.element("annotationPills").innerHTML, /pill-attachment/);
+  assert.deepEqual(publicQueued(chrome), [{ prompt: "poison", selector: "h1", tag: "annotation", text: "" }]);
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /bubble-attachment/);
 });
 
 test("only well-formed attachment refs survive the enqueue path (E5)", async () => {
@@ -5010,7 +7107,7 @@ test("only well-formed attachment refs survive the enqueue path (E5)", async () 
   // The one real ref is kept; every malformed entry is dropped before persisting,
   // so what reaches the server (and the +N count) reflects only deliverable images.
   assert.deepEqual(chrome.queued()[0].attachments, [{ id: good, name: "ok.png" }]);
-  assert.equal(chrome.element("annotationPills").innerHTML.match(/class="pill-attachment"/g)?.length, 1);
+  assert.equal(chrome.element("queuedLog").innerHTML.match(/class="bubble-attachment"/g)?.length, 1);
 });
 
 test("a non-array attachments field cannot wedge the queue (E5)", async () => {
@@ -5021,7 +7118,7 @@ test("a non-array attachments field cannot wedge the queue (E5)", async () => {
     prompt: { prompt: "bad", selector: "h1", tag: "annotation", text: "", attachments: "not-an-array" },
   });
 
-  assert.deepEqual(chrome.queued(), [{ prompt: "bad", selector: "h1", tag: "annotation", text: "" }]);
+  assert.deepEqual(publicQueued(chrome), [{ prompt: "bad", selector: "h1", tag: "annotation", text: "" }]);
 });
 
 test("a poisoned prompt already in the restored queue cannot wedge a reload (E5)", async () => {
@@ -5031,8 +7128,8 @@ test("a poisoned prompt already in the restored queue cannot wedge a reload (E5)
 
   // A tab poisoned before this fix still has the bad prompt on disk; loading it
   // must not throw, or the tab stays wedged even after upgrading.
-  assert.doesNotMatch(chrome.element("annotationPills").innerHTML, /pill-attachment/);
-  assert.match(chrome.element("annotationPills").innerHTML, /old poison/);
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /bubble-attachment/);
+  assert.match(chrome.element("queuedLog").innerHTML, /old poison/);
 });
 
 test("the chrome never honors an attachment delete driven by the artifact iframe (E2)", async () => {
@@ -5082,7 +7179,7 @@ test("a queued attachment ref is projected to primitives, not kept by reference 
   assert.deepEqual(chrome.queued()[0].attachments, [{ id, name: "ok.png" }]);
 
   chrome.element("send").onclick();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
 
   const submitted = posts.filter((post) => post.url === "/api/abc/prompts");
@@ -5445,6 +7542,49 @@ test("an agent reply retries resume() when audio auto-suspends with no further g
   assert.equal(calls.filter((call) => call === "start").length, 2, "the chime still plays once resume completes");
 });
 
+test("an agent reply that renders no transcript bubble does not chime", async () => {
+  let starts = 0;
+  class FakeAudioContext {
+    constructor() {
+      this.currentTime = 10;
+      this.destination = {};
+      this.state = "running";
+    }
+
+    resume() {
+      return Promise.resolve();
+    }
+
+    createOscillator() {
+      return {
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start() {
+          starts += 1;
+        },
+        stop() {},
+      };
+    }
+
+    createGain() {
+      return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} };
+    }
+  }
+
+  const chrome = await createChromeHarness({ audioContext: FakeAudioContext });
+  chrome.dispatchDocumentEvent("pointerdown");
+  await flushPromises();
+  chrome.setFocused(false);
+
+  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "" }) });
+  await flushPromises();
+  assert.equal(starts, 0, "an empty reply adds nothing to the transcript, so it must not chime");
+
+  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "Done" }) });
+  await flushPromises();
+  assert.equal(starts, 2, "a rendered reply still chimes");
+});
+
 test("the dock summarizes what the user should know while the sheet is down", async () => {
   const chrome = await createChromeHarness({
     mobile: true,
@@ -5487,7 +7627,7 @@ test("the dock summarizes what the user should know while the sheet is down", as
   // is sent the dock is back to reporting the agent.
   chrome.element("panelHead").dispatch("click", {});
   chrome.element("send").click();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   await flushPromises();
   assert.equal(chrome.queued().length, 0);
@@ -5508,7 +7648,7 @@ test("the dock reports an ended session", async () => {
 
   chrome.element("chatInput").value = "Ship it";
   chrome.element("sendAndEnd").click();
-  chrome.sendFrameMessage({ type: "lavish:snapshot", snapshot: "uid=1 body" });
+  chrome.sendSnapshot("uid=1 body");
   await flushPromises();
   await flushPromises();
   assert.equal(chrome.element("sendAndEnd").disabled, true, "the session ended");
@@ -5575,4 +7715,2059 @@ test("crossing the breakpoint in either direction leaves no sheet state behind",
   assert.equal(state.scrollInert, true);
   assert.equal(chrome.focusLog.at(-1), "panelToggle");
   assert.equal(chrome.storage.has("lavish-axi:sheet-open:abc"), false);
+});
+
+// ---- Queued and sent notes are one conversation ----
+// A note the reviewer queues is a bubble on their side of the transcript from the moment they
+// queue it: dashed and removable while it lives only in this tab, settled in place once the
+// server's transcript carries it. Before this, queued notes were pills in a separate region and
+// sent notes vanished from the panel entirely, so the conversation read as one-sided.
+
+test("a queued note is a dashed bubble at the end of the conversation with its anchor and edit and remove controls", async () => {
+  const chrome = await createChromeHarness();
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Rename this", selector: "h2#phase-1", tag: "h2", text: "Phase 1: Inventory" },
+  });
+
+  const html = chrome.element("queuedLog").innerHTML;
+  assert.match(
+    html,
+    /^<div class="bubble user queued" data-index="0"><small>Queued <button class="queued-edit"[^>]*data-index="0"/,
+  );
+  assert.match(html, /<button class="queued-remove"[^>]*data-index="0"/);
+  assert.match(
+    html,
+    /<span class="anchor-kind">&lt;h2&gt;<\/span><span class="anchor-excerpt">“Phase 1: Inventory”<\/span>/,
+  );
+  assert.match(html, /title="Phase 1: Inventory\nh2#phase-1"/);
+  assert.match(html, /<div class="bubble-text">Rename this<\/div>/);
+  assert.equal(
+    chrome.element("chatLog").children.length,
+    0,
+    "nothing joins the transcript until the server accepts it",
+  );
+});
+
+// The chrome derives a queued note's anchor itself (the prompt has not reached the server), and the
+// server derives the sent note's anchor. A bubble must not change its anchor when it settles, so the
+// two rules are pinned against the same fixtures, one per prompt kind.
+test("a queued note's remove control clears memory, storage, and its bubble", async () => {
+  const chrome = await createChromeHarness();
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Remove this", selector: "h2", tag: "h2", text: "Heading" },
+  });
+  assert.equal(chrome.queued().length, 1);
+  assert.equal(chrome.storage.has("lavish-axi:queued:abc"), true);
+
+  const [removeButton] = chrome.element("queuedLog").querySelectorAll(".queued-remove");
+  removeButton.click({ stopPropagation() {} });
+
+  assert.deepEqual(chrome.queued(), []);
+  assert.equal(chrome.storage.has("lavish-axi:queued:abc"), false);
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+});
+
+test("the chrome's queued anchor agrees with the server's transcript anchor for every prompt kind", async () => {
+  const fixtures = [
+    { prompt: "note", selector: "h2#phase-1", tag: "h2", text: "Phase 1: Inventory" },
+    {
+      prompt: "note",
+      selector: "main > p",
+      tag: "text",
+      text: "marketing site",
+      target: {
+        type: "text-range",
+        text: "marketing site",
+        selector: "main > p",
+        commonAncestorSelector: "main > p",
+        start: { selector: "main > p", path: [], offset: 0 },
+        end: { selector: "main > p", path: [], offset: 14 },
+      },
+    },
+    {
+      prompt: "note",
+      selector: "td",
+      tag: "td",
+      text: "Annotation card",
+      target: { type: "table-cell", rowLabel: "Annotation card", columnLabel: "Risk", text: "Annotation card" },
+    },
+    {
+      prompt: "note",
+      selector: "td",
+      tag: "td",
+      text: "Drive",
+      target: { type: "table-cell", rowLabel: "", columnLabel: "", text: "Drive" },
+    },
+    {
+      prompt: "note",
+      selector: "svg g.node",
+      tag: "mermaid-node",
+      text: "Classify",
+      target: { type: "mermaid-node", diagramId: "d", nodeId: "n", label: "Classify checks", selector: "svg g.node" },
+    },
+    {
+      prompt: "note",
+      selector: "",
+      tag: "whiteboard",
+      text: "Whiteboard: diagram 2",
+      target: { type: "excalidraw-scene", diagramIndex: 1 },
+    },
+    {
+      prompt: "note",
+      selector: "",
+      tag: "layout-warnings",
+      text: "2 layout issues",
+      target: { type: "layout-warnings", warnings: [{ id: "a" }, { id: "b" }] },
+    },
+    { prompt: "note", selector: "", tag: "message", text: "Freeform message" },
+  ];
+  const unescape = (value) =>
+    value
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&amp;/g, "&");
+  for (const fixture of fixtures) {
+    const chrome = await createChromeHarness();
+    chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: fixture });
+    const html = chrome.element("queuedLog").innerHTML;
+    const expected = chatEntryForPrompt({ uid: "", ...fixture }, "2026-09-15T00:00:00.000Z").anchor;
+    const rendered = html.match(
+      /<div class="anchor" title="([^"]*)"><span class="anchor-kind">([^<]*)<\/span>(?:<span class="anchor-excerpt(?: text)?">([^<]*)<\/span>)?<\/div>/,
+    );
+    if (!expected) {
+      assert.equal(rendered, null, `${fixture.tag}: no anchor`);
+      continue;
+    }
+    assert.ok(rendered, `${fixture.tag}: anchor rendered`);
+    assert.equal(unescape(rendered[2]), expected.label, `${fixture.tag}: label`);
+    assert.equal(unescape(rendered[3] || ""), "“" + expected.excerpt + "”", `${fixture.tag}: excerpt`);
+    assert.equal(
+      unescape(rendered[1]),
+      [expected.excerpt, expected.selector].filter(Boolean).join("\n"),
+      `${fixture.tag}: hover`,
+    );
+  }
+});
+
+test("a sent batch settles in place: notes read Sending until the server's transcript carries them", async () => {
+  let resolvePost = () => {};
+  const transcript = [
+    {
+      role: "user",
+      kind: "annotation",
+      text: "Rename this",
+      at: "2026-09-15T00:00:00.000Z",
+      anchor: { kind: "element", label: "<h2>", excerpt: "Phase 1: Inventory", selector: "h2#phase-1" },
+    },
+    { role: "user", kind: "message", text: "Keep the table", at: "2026-09-15T00:00:01.000Z" },
+  ];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        return new Promise((resolve) => {
+          resolvePost = () =>
+            resolve({ ok: true, json: async () => ({ status: "queued", pending_prompts: 2, chat: transcript }) });
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Rename this", selector: "h2#phase-1", tag: "h2", text: "Phase 1: Inventory" },
+  });
+  chrome.element("chatInput").value = "Keep the table";
+  chrome.element("send").click();
+
+  // Pressing Send commits the batch: both notes read Sending, nothing is in the transcript yet,
+  // and a committed note cannot be removed.
+  const inFlight = chrome.element("queuedLog").innerHTML;
+  assert.equal((inFlight.match(/<small>Sending… /g) || []).length, 2);
+  assert.doesNotMatch(inFlight, /<small>Queued /);
+  assert.equal(chrome.element("chatLog").children.length, 0);
+  const [removeButton] = chrome.element("queuedLog").querySelectorAll(".queued-remove");
+  assert.equal(removeButton.disabled, true);
+
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  resolvePost();
+  await flushPromises();
+
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+  assert.deepEqual(chrome.queued(), []);
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 2);
+  assert.match(
+    bubbles[0].innerHTML,
+    /^<small>You<\/small><div class="anchor" [^>]*><span class="anchor-kind">&lt;h2&gt;<\/span>/,
+  );
+  assert.match(bubbles[0].innerHTML, /<div class="bubble-text">Rename this<\/div>/);
+  assert.equal(withoutReceipt(bubbles[1].innerHTML), '<small>You</small><div class="bubble-text">Keep the table</div>');
+});
+
+test("an accepted note merges before live entries that arrived before its response", async () => {
+  for (const eventName of ["chat-sync", "agent-reply"]) {
+    let resolvePost = () => {};
+    const chrome = await createChromeHarness({
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/prompts")) {
+          return new Promise((resolve) => {
+            resolvePost = () =>
+              resolve({
+                ok: true,
+                json: async () => ({
+                  status: "queued",
+                  chat: [{ role: "user", kind: "message", text: "Sent note" }],
+                }),
+              });
+          });
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    });
+    chrome.element("chatInput").value = "Sent note";
+    chrome.element("send").click();
+    chrome.sendSnapshot("uid=1 body");
+    await flushPromises();
+
+    const reply = { role: "agent", text: "Newer reply", html: "<p>Newer reply</p>" };
+    chrome.eventSource().listeners.get(eventName)({
+      data: JSON.stringify(eventName === "chat-sync" ? { chat: [reply] } : reply),
+    });
+    resolvePost();
+    await flushPromises();
+
+    const bubbles = chrome.element("chatLog").children;
+    assert.equal(bubbles.length, 2, eventName);
+    assert.equal(
+      withoutReceipt(bubbles[0].innerHTML),
+      '<small>You</small><div class="bubble-text">Sent note</div>',
+      eventName,
+    );
+    assert.equal(bubbles[1].innerHTML, '<small>Agent</small><div class="chat-md"><p>Newer reply</p></div>', eventName);
+    assert.equal(chrome.element("queuedLog").innerHTML, "", eventName);
+  }
+});
+
+test("an accepted transcript consumes live entries it already contains", async () => {
+  for (const responseIncludesReply of [true, false]) {
+    let resolvePost = () => {};
+    const base = { role: "user", kind: "message", text: "Earlier note", at: "2026-09-15T00:00:00.000Z" };
+    const sent = { role: "user", kind: "message", text: "Sent note", at: "2026-09-15T00:00:01.000Z" };
+    const reply = {
+      role: "agent",
+      text: "Newer reply",
+      html: "<p>Newer reply</p>",
+      at: "2026-09-15T00:00:02.000Z",
+    };
+    const authoritativeChat = [base, sent, reply];
+    const chrome = await createChromeHarness({
+      sessionData: { ...defaultSessionData, initialChat: [base] },
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/prompts")) {
+          return new Promise((resolve) => {
+            resolvePost = () =>
+              resolve({
+                ok: true,
+                json: async () => ({
+                  status: "queued",
+                  chat: responseIncludesReply ? authoritativeChat : [base, sent],
+                }),
+              });
+          });
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    });
+    chrome.element("chatInput").value = "Sent note";
+    chrome.element("send").click();
+    chrome.sendSnapshot("uid=1 body");
+    await flushPromises();
+    chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify(reply) });
+
+    resolvePost();
+    await flushPromises();
+
+    let bubbles = chrome.element("chatLog").children;
+    assert.equal(bubbles.length, 3, String(responseIncludesReply));
+    assert.match(bubbles[0].innerHTML, /Earlier note/);
+    assert.match(bubbles[1].innerHTML, /Sent note/);
+    assert.match(bubbles[2].innerHTML, /Newer reply/);
+
+    chrome.eventSource().listeners.get("chat-sync")({
+      data: JSON.stringify({ chat: authoritativeChat }),
+    });
+    bubbles = chrome.element("chatLog").children;
+    assert.equal(bubbles.length, 3, String(responseIncludesReply));
+    assert.match(bubbles[2].innerHTML, /Newer reply/);
+  }
+});
+
+test("an acceptance sync settles a matching local note before the prompts response", async () => {
+  let resolvePost = () => {};
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        return new Promise((resolve) => {
+          resolvePost = () => resolve({ ok: true, json: async () => ({ status: "queued", chat: [] }) });
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  const prompt = {
+    prompt: "Rename this",
+    selector: "h2#phase-1",
+    tag: "h2",
+    text: "Phase 1",
+    attachments: [{ id: "a".repeat(64) + ".png", name: "reference.png" }],
+  };
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt });
+  const promptId = chrome.queued()[0].prompt_id;
+  assertPromptIdentity(promptId);
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  const acceptedEntry = chatEntryForPrompt({ uid: "", ...prompt, prompt_id: promptId }, "2026-09-15T00:00:00.000Z");
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: [acceptedEntry] }) });
+
+  assert.deepEqual(chrome.queued(), []);
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+  assert.equal(chrome.element("chatLog").children.length, 1);
+  resolvePost();
+  await flushPromises();
+});
+
+test("one transcript entry cannot settle a second identical queued note", async () => {
+  let resolveFirstPost = () => {};
+  const postedBodies = [];
+  const acceptedEntry = { role: "user", kind: "message", text: "Repeat this" };
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/prompts")) {
+        postedBodies.push(JSON.parse(init.body));
+        if (postedBodies.length === 1) {
+          return new Promise((resolve) => {
+            resolveFirstPost = () =>
+              resolve({
+                ok: true,
+                json: async () => ({
+                  status: "queued",
+                  chat: [{ ...acceptedEntry, prompt_id: postedBodies[0].prompts[0].prompt_id }],
+                }),
+              });
+          });
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            status: "queued",
+            chat: postedBodies.map((body) => ({ ...acceptedEntry, prompt_id: body.prompts[0].prompt_id })),
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.element("chatInput").value = "Repeat this";
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 first");
+  await flushPromises();
+
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Repeat this", selector: "", tag: "message", text: "Freeform message" },
+  });
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({ chat: [{ ...acceptedEntry, prompt_id: postedBodies[0].prompts[0].prompt_id }] }),
+  });
+  assert.equal(chrome.queued().length, 1);
+
+  resolveFirstPost();
+  await flushPromises();
+  assert.equal(chrome.queued().length, 1);
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=2 second");
+  await flushPromises();
+  assert.equal(postedBodies.length, 2);
+  assert.equal(postedBodies[1].prompts[0].prompt, "Repeat this");
+  assert.notEqual(postedBodies[0].prompts[0].prompt_id, postedBodies[1].prompts[0].prompt_id);
+});
+
+test("a restored duplicate note survives history at boot and settles only on a later sync", async () => {
+  let resolvePost = () => {};
+  /** @type {any} */
+  let postedBody;
+  const prompt = { uid: "", prompt: "Same words", selector: "", tag: "message", text: "Freeform message" };
+  const historicalEntry = { role: "user", kind: "message", text: "Same words", at: "2026-09-14T00:00:00.000Z" };
+  const acceptedEntry = { ...historicalEntry, at: "2026-09-15T00:00:00.000Z" };
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [historicalEntry] },
+    storedQueue: [prompt],
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/prompts")) {
+        postedBody = JSON.parse(init.body);
+        return new Promise((resolve) => {
+          resolvePost = () =>
+            resolve({
+              ok: true,
+              json: async () => ({
+                status: "queued",
+                chat: [historicalEntry, { ...acceptedEntry, prompt_id: postedBody.prompts[0].prompt_id }],
+              }),
+            });
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  assert.equal(chrome.queued().length, 1);
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  assert.equal(postedBody.prompts.length, 1);
+  assert.equal(postedBody.prompts[0].prompt, "Same words");
+  assertPromptIdentity(postedBody.prompts[0].prompt_id);
+
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({
+      chat: [historicalEntry, { ...acceptedEntry, prompt_id: postedBody.prompts[0].prompt_id }],
+    }),
+  });
+  assert.deepEqual(chrome.queued(), []);
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+
+  resolvePost();
+  await flushPromises();
+});
+
+test("retrying after a lost prompts response does not resend accepted feedback", async () => {
+  let rejectPost = () => {};
+  let postCount = 0;
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        postCount += 1;
+        return new Promise((_, reject) => {
+          rejectPost = () => reject(new Error("response lost"));
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.element("chatInput").value = "Keep the accepted note";
+  chrome.element("send").click();
+  const promptId = chrome.queued()[0].prompt_id;
+  assertPromptIdentity(promptId);
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({
+      chat: [{ role: "user", kind: "message", text: "Keep the accepted note", prompt_id: promptId }],
+    }),
+  });
+  rejectPost();
+  await flushPromises();
+  chrome.element("send").click();
+  await flushPromises();
+
+  assert.equal(postCount, 1);
+  assert.deepEqual(chrome.queued(), []);
+});
+
+test("a WebSocket acceptance sync settles only the note whose identity it acknowledges", async () => {
+  let resolvePost = () => {};
+  /** @type {any} */
+  let postedBody;
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/prompts")) {
+        postedBody = JSON.parse(init.body);
+        return new Promise((resolve) => {
+          resolvePost = () =>
+            resolve({ ok: true, json: async () => ({ status: "queued", chat: postedBody.prompts.map(() => ({})) }) });
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: identicalProjectionNote(0) });
+  const promptId = chrome.queued()[0].prompt_id;
+  assertPromptIdentity(promptId);
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  const acceptedEntry = chatEntryForPrompt(
+    { uid: "", ...identicalProjectionNote(0), prompt_id: promptId },
+    "2026-09-15T00:00:00.000Z",
+  );
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: [acceptedEntry] }) });
+
+  assert.deepEqual(chrome.queued(), []);
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+  assert.equal(postedBody.prompts[0].prompt_id, promptId);
+  resolvePost();
+  await flushPromises();
+});
+
+test("a reconnect initial sync settles this tab's in-flight note by identity", async () => {
+  let resolvePost = () => {};
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        return new Promise((resolve) => {
+          resolvePost = () => resolve({ ok: true, json: async () => ({ status: "queued", chat: [] }) });
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: identicalProjectionNote(0) });
+  const promptId = chrome.queued()[0].prompt_id;
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  chrome.webSocket().protocolListeners.get("close")();
+  chrome.runTimers(500);
+  const acceptedEntry = chatEntryForPrompt(
+    { uid: "", ...identicalProjectionNote(0), prompt_id: promptId },
+    "2026-09-15T00:00:00.000Z",
+  );
+  chrome.webSocketAt(1).listeners.get("chat-sync")({ data: JSON.stringify({ chat: [acceptedEntry] }) });
+
+  assert.deepEqual(chrome.queued(), []);
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+  resolvePost();
+  await flushPromises();
+});
+
+test("reload after a lost prompts response settles the accepted note and does not resend it", async () => {
+  const promptId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const prompt = {
+    uid: "",
+    prompt: "Keep this note",
+    selector: "h2#phase-1",
+    tag: "h2",
+    text: "Phase 1",
+    prompt_id: promptId,
+  };
+  const accepted = chatEntryForPrompt({ ...prompt }, "2026-09-15T00:00:00.000Z");
+  let postCount = 0;
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [accepted] },
+    storedQueue: [prompt],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        postCount += 1;
+        return { ok: true, json: async () => ({ status: "queued", chat: [accepted] }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  assert.deepEqual(chrome.queued(), []);
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+  assert.equal(chrome.element("chatLog").children.length, 1);
+  chrome.element("send").click();
+  await flushPromises();
+  assert.equal(postCount, 0);
+});
+
+test("reload after a lost response settles an accepted anchor-only prompt exactly once", async () => {
+  const promptId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const prompt = {
+    uid: "",
+    prompt: "",
+    selector: "p#summary",
+    tag: "text",
+    text: "",
+    target: { type: "text-range", text: "selected words" },
+    prompt_id: promptId,
+  };
+  const accepted = chatEntryForPrompt(prompt, "2026-09-15T00:00:00.000Z");
+  let postCount = 0;
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [accepted] },
+    storedQueue: [prompt],
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        postCount += 1;
+        return { ok: true, json: async () => ({ status: "queued", chat: [accepted] }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  assert.deepEqual(chrome.queued(), []);
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+  assert.equal(chrome.element("chatLog").children.length, 1);
+  chrome.element("send").click();
+  await flushPromises();
+  assert.equal(postCount, 0);
+});
+
+test("two tabs with identical chat projections settle only their own submission", async () => {
+  let resolveA = () => {};
+  let resolveB = () => {};
+  /** @type {any[]} */
+  const postsA = [];
+  /** @type {any[]} */
+  const postsB = [];
+  const chromeA = await createChromeHarness({
+    storage: new Map(),
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/prompts")) {
+        postsA.push(JSON.parse(init.body));
+        return new Promise((resolve) => {
+          resolveA = () =>
+            resolve({
+              ok: true,
+              json: async () => ({
+                status: "queued",
+                chat: [
+                  chatEntryForPrompt(
+                    { uid: "", ...identicalProjectionNote(0), prompt_id: postsA[0].prompts[0].prompt_id },
+                    "2026-09-15T00:00:00.000Z",
+                  ),
+                ],
+              }),
+            });
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  const chromeB = await createChromeHarness({
+    storage: new Map(),
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith("/prompts")) {
+        postsB.push(JSON.parse(init.body));
+        return new Promise((resolve) => {
+          resolveB = () =>
+            resolve({
+              ok: true,
+              json: async () => ({
+                status: "queued",
+                chat: [
+                  chatEntryForPrompt(
+                    { uid: "", ...identicalProjectionNote(0), prompt_id: postsA[0].prompts[0].prompt_id },
+                    "2026-09-15T00:00:00.000Z",
+                  ),
+                  chatEntryForPrompt(
+                    { uid: "", ...identicalProjectionNote(5), prompt_id: postsB[0].prompts[0].prompt_id },
+                    "2026-09-15T00:00:01.000Z",
+                  ),
+                ],
+              }),
+            });
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+
+  chromeA.sendFrameMessage({ type: "lavish:queuePrompt", prompt: identicalProjectionNote(0) });
+  chromeB.sendFrameMessage({ type: "lavish:queuePrompt", prompt: identicalProjectionNote(5) });
+  const idA = chromeA.queued()[0].prompt_id;
+  const idB = chromeB.queued()[0].prompt_id;
+  assertPromptIdentity(idA);
+  assertPromptIdentity(idB);
+  assert.notEqual(idA, idB);
+  assert.deepEqual(
+    chatEntryForPrompt({ uid: "", ...identicalProjectionNote(0) }, "t").anchor,
+    chatEntryForPrompt({ uid: "", ...identicalProjectionNote(5) }, "t").anchor,
+  );
+
+  chromeA.element("send").click();
+  chromeA.sendSnapshot("uid=1 a");
+  chromeB.element("send").click();
+  chromeB.sendSnapshot("uid=1 b");
+  await flushPromises();
+
+  const entryA = chatEntryForPrompt(
+    { uid: "", ...identicalProjectionNote(0), prompt_id: idA },
+    "2026-09-15T00:00:00.000Z",
+  );
+  chromeB.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: [entryA] }) });
+  assert.equal(chromeB.queued().length, 1, "tab B must not settle tab A's identical-projection note");
+  assert.equal(chromeB.queued()[0].prompt_id, idB);
+
+  resolveA();
+  await flushPromises();
+  assert.deepEqual(chromeA.queued(), []);
+  resolveB();
+  await flushPromises();
+  assert.deepEqual(chromeB.queued(), []);
+  assert.equal(postsA.length, 1);
+  assert.equal(postsB.length, 1);
+  assert.equal(postsA[0].prompts[0].prompt_id, idA);
+  assert.equal(postsB[0].prompts[0].prompt_id, idB);
+});
+
+test("an iframe-supplied prompt identity is replaced before the note is queued", async () => {
+  const chrome = await createChromeHarness();
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { ...identicalProjectionNote(0), prompt_id: "stolen-identity" },
+  });
+  const stored = chrome.queued()[0];
+  assertPromptIdentity(stored.prompt_id);
+  assert.notEqual(stored.prompt_id, "stolen-identity");
+});
+
+test("an older live sync does not hide the transcript accepted by the prompts response", async () => {
+  let resolvePost = () => {};
+  const acceptedChat = [{ role: "user", kind: "message", text: "Sent note" }];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        return new Promise((resolve) => {
+          resolvePost = () => resolve({ ok: true, json: async () => ({ status: "queued", chat: acceptedChat }) });
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.element("chatInput").value = "Sent note";
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: [] }) });
+  resolvePost();
+  await flushPromises();
+
+  assert.equal(chrome.element("queuedLog").innerHTML, "");
+  assert.equal(chrome.element("chatLog").children.length, 1);
+  assert.equal(
+    withoutReceipt(chrome.element("chatLog").children[0].innerHTML),
+    '<small>You</small><div class="bubble-text">Sent note</div>',
+  );
+});
+
+test("a stale prompts response cannot remove a newer concurrent note", async () => {
+  let resolvePost = () => {};
+  const first = { role: "user", kind: "message", text: "First note" };
+  const second = { role: "user", kind: "message", text: "Second note" };
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        return new Promise((resolve) => {
+          resolvePost = () => resolve({ ok: true, json: async () => ({ status: "queued", chat: [first] }) });
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.element("chatInput").value = "First note";
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: [first, second] }) });
+  resolvePost();
+  await flushPromises();
+
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 2);
+  assert.match(bubbles[0].innerHTML, /First note/);
+  assert.match(bubbles[1].innerHTML, /Second note/);
+});
+
+test("a stale live sync cannot remove a newer agent reply", async () => {
+  const sent = { role: "user", kind: "message", text: "Sent note" };
+  const reply = { role: "agent", text: "New reply", html: "<p>New reply</p>" };
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [sent] },
+  });
+
+  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify(reply) });
+  chrome.eventSource().listeners.get("chat-sync")({ data: JSON.stringify({ chat: [sent] }) });
+
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 2);
+  assert.match(bubbles[0].innerHTML, /Sent note/);
+  assert.equal(bubbles[1].innerHTML, '<small>Agent</small><div class="chat-md"><p>New reply</p></div>');
+});
+
+test("a transcript sync accepts updated rendering for the same stored agent entry", async () => {
+  const storedReply = {
+    role: "agent",
+    text: "Structured reply",
+    html: "<p>Old rendering</p>",
+    at: "2026-09-15T00:00:00.000Z",
+  };
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [storedReply] },
+  });
+
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({
+      chat: [{ ...storedReply, html: "<p><strong>New rendering</strong></p>" }],
+    }),
+  });
+
+  assert.equal(
+    chrome.element("chatLog").lastAppendedChild.innerHTML,
+    '<small>Agent</small><div class="chat-md"><p><strong>New rendering</strong></p></div>',
+  );
+});
+
+test("a live agent reply remains reconcilable with a later sent-note transcript", async () => {
+  for (const includeEventTimestamp of [true, false]) {
+    let resolvePost = () => {};
+    const reply = {
+      role: "agent",
+      text: "Agent reply",
+      html: "<p>Agent reply</p>",
+      at: "2026-09-15T00:00:00.000Z",
+    };
+    const sent = {
+      role: "user",
+      kind: "message",
+      text: "Reviewer note",
+      at: "2026-09-15T00:00:01.000Z",
+    };
+    const chrome = await createChromeHarness({
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/prompts")) {
+          return new Promise((resolve) => {
+            resolvePost = () => resolve({ ok: true, json: async () => ({ status: "queued", chat: [reply, sent] }) });
+          });
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    });
+    const eventReply = includeEventTimestamp ? reply : { role: reply.role, text: reply.text, html: reply.html };
+    chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify(eventReply) });
+    chrome.element("chatInput").value = "Reviewer note";
+    chrome.element("send").click();
+    chrome.sendSnapshot("uid=1 body");
+    await flushPromises();
+
+    resolvePost();
+    await flushPromises();
+
+    assert.equal(chrome.element("queuedLog").innerHTML, "", String(includeEventTimestamp));
+    assert.match(chrome.element("chatLog").lastAppendedChild.innerHTML, /Reviewer note/, String(includeEventTimestamp));
+  }
+});
+
+test("a failed send returns its notes to Queued with the remove control back", async () => {
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) throw new Error("network unavailable");
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.element("chatInput").value = "Do not lose this";
+  chrome.element("send").click();
+  assert.match(chrome.element("queuedLog").innerHTML, /<small>Sending… /);
+
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  assert.match(chrome.element("queuedLog").innerHTML, /<small>Queued /);
+  const [removeButton] = chrome.element("queuedLog").querySelectorAll(".queued-remove");
+  assert.equal(removeButton.disabled, false);
+  assert.equal(
+    chrome.element("chatLog").children.length,
+    0,
+    "a note that never reached the server is not in the transcript",
+  );
+});
+
+// ---- Agent prose renders as structure; user text never renders as html ----
+
+test("an agent reply renders the server's html and a text-only reply stays escaped", async () => {
+  const chrome = await createChromeHarness();
+  chrome.eventSource().listeners.get("agent-reply")({
+    data: JSON.stringify({ text: "Done.\n\n- one", html: "<p>Done.</p><ul><li>one</li></ul>" }),
+  });
+  assert.equal(
+    chrome.element("chatLog").lastAppendedChild.innerHTML,
+    '<small>Agent</small><div class="chat-md"><p>Done.</p><ul><li>one</li></ul></div>',
+  );
+
+  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "<img src=x onerror=alert(1)>" }) });
+  assert.equal(
+    chrome.element("chatLog").lastAppendedChild.innerHTML,
+    '<small>Agent</small><div class="bubble-text">&lt;img src=x onerror=alert(1)&gt;</div>',
+  );
+});
+
+test("an unavailable transcript image becomes an explicit expired placeholder", async () => {
+  const chrome = await createChromeHarness();
+  const bubble = chrome.element("history-bubble");
+  const image = chrome.element("history-image");
+  image.tagName = "IMG";
+  image.className = "bubble-attachment";
+  image.alt = "checkout-reference.png";
+  bubble.appendChild(image);
+  chrome.element("chatLog").appendChild(bubble);
+
+  chrome.element("chatLog").dispatch("error", { target: image });
+
+  const [expired] = bubble.children;
+  assert.equal(expired.tagName, "SPAN");
+  assert.equal(expired.className, "bubble-attachment bubble-attachment-expired");
+  assert.equal(expired.textContent, "Image expired");
+  assert.equal(expired.title, "checkout-reference.png");
+
+  const queuedImage = chrome.element("queued-image");
+  queuedImage.tagName = "IMG";
+  queuedImage.className = "bubble-attachment";
+  chrome.element("queuedLog").appendChild(queuedImage);
+  chrome.element("queuedLog").dispatch("error", { target: queuedImage });
+  assert.equal(chrome.element("queuedLog").children[0], queuedImage);
+});
+
+test("a synced transcript renders sent notes with anchors and thumbnails and never a user entry as html", async () => {
+  const chrome = await createChromeHarness();
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({
+      chat: [
+        { role: "user", kind: "message", text: "<b>bold</b>", html: "<b>bold</b>" },
+        {
+          role: "user",
+          kind: "annotation",
+          text: "note",
+          anchor: { kind: "text", label: "text", excerpt: "<i>sel</i>", selector: "p" },
+          attachments: Array.from({ length: 6 }, (_, i) => ({ id: String(i).repeat(64) + ".png", name: `i${i}.png` })),
+        },
+        { role: "agent", text: "ok", html: "<p>ok</p>" },
+      ],
+    }),
+  });
+  const [message, note, reply] = chrome.element("chatLog").children;
+  assert.equal(
+    withoutReceipt(message.innerHTML),
+    '<small>You</small><div class="bubble-text">&lt;b&gt;bold&lt;/b&gt;</div>',
+  );
+  assert.match(
+    note.innerHTML,
+    /<span class="anchor-kind">text<\/span><span class="anchor-excerpt text">“&lt;i&gt;sel&lt;\/i&gt;”<\/span>/,
+  );
+  assert.equal(note.innerHTML.match(/class="bubble-attachment"/g)?.length, 4);
+  assert.match(note.innerHTML, /class="bubble-attachment-more"[^>]*>\+2</);
+  assert.equal(reply.innerHTML, '<small>Agent</small><div class="chat-md"><p>ok</p></div>');
+});
+
+test("a queued note settles from a compact ack after its transcript entry is evicted", async () => {
+  const promptId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const kept = {
+    role: "user",
+    kind: "message",
+    text: "Kept note",
+    prompt_id: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+  };
+  let posted = 0;
+  const chrome = await createChromeHarness({
+    storedQueue: [
+      { prompt: "Evicted note", selector: "", tag: "message", text: "Freeform message", prompt_id: promptId },
+    ],
+    sessionData: {
+      ...defaultSessionData,
+      initialChat: [kept],
+      initialChatAckIds: [promptId],
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        posted += 1;
+        return { ok: true, json: async () => ({ status: "queued", chat: [kept], ack_ids: [promptId] }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  assert.deepEqual(chrome.queued(), []);
+  chrome.element("send").click();
+  await flushPromises();
+  assert.equal(posted, 0, "an evicted identity must not be sent again");
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 1);
+  assert.match(bubbles[0].innerHTML, /Kept note/);
+});
+
+test("a live sync that dropped a prefix still settles from ack_ids", async () => {
+  let rejectPost = () => {};
+  let postCount = 0;
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/prompts")) {
+        postCount += 1;
+        return new Promise((_, reject) => {
+          rejectPost = () => reject(new Error("response lost"));
+        });
+      }
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.element("chatInput").value = "Evicted after accept";
+  chrome.element("send").click();
+  const promptId = chrome.queued()[0].prompt_id;
+  assertPromptIdentity(promptId);
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+  rejectPost();
+  await flushPromises();
+
+  const kept = { role: "user", kind: "message", text: "Later note", prompt_id: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff" };
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({ chat: [kept], ack_ids: [promptId] }),
+  });
+  assert.deepEqual(chrome.queued(), []);
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 retry");
+  await flushPromises();
+  assert.equal(postCount, 1, "settlement from ack_ids must prevent a second POST");
+});
+
+test("a size-bound transcript sync may drop a prefix but a stale sync cannot drop a newer tail", async () => {
+  const older = { role: "user", kind: "message", text: "Older note" };
+  const newer = { role: "user", kind: "message", text: "Newer note" };
+  const latest = { role: "user", kind: "message", text: "Latest note" };
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [older, newer] },
+  });
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({ chat: [newer, latest], ack_ids: [] }),
+  });
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 2);
+  assert.match(bubbles[0].innerHTML, /Newer note/);
+  assert.match(bubbles[1].innerHTML, /Latest note/);
+});
+
+test("a newer bounded sync replaces the transcript without overlap and rejects stale revisions", async () => {
+  const old = { role: "user", kind: "message", text: "Evicted note" };
+  const kept = { role: "user", kind: "message", text: "Newest note" };
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [old], initialChatRevision: 1 },
+  });
+
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({ chat: [kept], ack_ids: [], chat_revision: 2 }),
+  });
+  assert.equal(chrome.element("chatLog").children.length, 1);
+  assert.match(chrome.element("chatLog").children[0].innerHTML, /Newest note/);
+
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({ chat: [old], ack_ids: [], chat_revision: 1 }),
+  });
+  assert.equal(chrome.element("chatLog").children.length, 1);
+  assert.match(chrome.element("chatLog").children[0].innerHTML, /Newest note/);
+
+  chrome.eventSource().listeners.get("agent-reply")({
+    data: JSON.stringify({ role: "agent", text: "Oversized reply" }),
+  });
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({ chat: [], ack_ids: [], chat_revision: 3 }),
+  });
+  assert.equal(chrome.element("chatLog").children.length, 0);
+});
+
+// The live-event socket reconnects forever on a 5s cap, and a dead server is indistinguishable
+// from a quiet one: the page kept rendering its last state and told the user nothing until they
+// reloaded into a browser connection error.
+const LIVE_EVENT_RECONNECT_DELAYS_MS = [500, 1000, 2000, 4000, 5000];
+
+function dropLiveStream(chrome, delayMs) {
+  chrome.webSocketAt(chrome.webSocketCount() - 1).protocolListeners.get("close")();
+  chrome.runTimers(delayMs);
+}
+
+function recoverLiveStream(chrome) {
+  chrome.webSocketAt(chrome.webSocketCount() - 1).protocolListeners.get("open")();
+}
+
+test("a live stream that stays down says so, and reconnecting retires the notice", async () => {
+  const chrome = await createChromeHarness();
+  const banner = chrome.element("outdatedBanner");
+  assert.equal(banner.hidden, true);
+
+  // A few dropped reconnects is a flaky moment, not a server that went away.
+  for (const delay of LIVE_EVENT_RECONNECT_DELAYS_MS.slice(0, 4)) dropLiveStream(chrome, delay);
+  assert.equal(banner.hidden, true);
+
+  dropLiveStream(chrome, LIVE_EVENT_RECONNECT_DELAYS_MS[4]);
+  assert.equal(banner.hidden, false);
+  assert.match(chrome.element("outdatedText").textContent, /no longer running/);
+
+  // Recovery retires it on its own - the user never had to reload to find out.
+  recoverLiveStream(chrome);
+  assert.equal(banner.hidden, true);
+});
+
+test("a dismissed server-unreachable notice stays dismissed until the stream actually recovers", async () => {
+  const chrome = await createChromeHarness();
+  const banner = chrome.element("outdatedBanner");
+  for (const delay of LIVE_EVENT_RECONNECT_DELAYS_MS) dropLiveStream(chrome, delay);
+  assert.equal(banner.hidden, false);
+
+  chrome.element("outdatedDismiss").onclick();
+  assert.equal(banner.hidden, true);
+
+  // Every later reconnect also fails, and re-raising the banner they just dismissed would make it
+  // unclosable while the server stays down.
+  dropLiveStream(chrome, 5000);
+  dropLiveStream(chrome, 5000);
+  assert.equal(banner.hidden, true);
+
+  // A recovery followed by a fresh outage is a new event, so it may speak again.
+  recoverLiveStream(chrome);
+  for (const delay of LIVE_EVENT_RECONNECT_DELAYS_MS) dropLiveStream(chrome, delay);
+  assert.equal(banner.hidden, false);
+});
+
+test("a reconnect does not retire the banner a server replacement raised", async () => {
+  const chrome = await createChromeHarness();
+  const banner = chrome.element("outdatedBanner");
+  chrome.webSocket().listeners.get("chrome-outdated")({ data: JSON.stringify({ reason: "upgrade" }) });
+  assert.equal(banner.hidden, false);
+  assert.match(chrome.element("outdatedText").textContent, /Lavish was updated/);
+
+  // The server really was replaced; reconnecting to its successor does not make that untrue, and
+  // the page is still running the previous chrome.
+  dropLiveStream(chrome, LIVE_EVENT_RECONNECT_DELAYS_MS[0]);
+  recoverLiveStream(chrome);
+  assert.equal(banner.hidden, false);
+  assert.match(chrome.element("outdatedText").textContent, /Lavish was updated/);
+});
+
+// ---------------------------------------------------------------------------
+// Revision legend
+//
+// The payload arrives over postMessage from a sandboxed frame rendering author
+// content, so the chrome re-validates it even though its own SDK built it.
+// These drive that revalidation through the real client.
+
+const REVISION_PALETTE_FIXTURE = [
+  { hex: "#0072b2", borderStyle: "solid", pattern: "none" },
+  { hex: "#d55e00", borderStyle: "dashed", pattern: "diagonal" },
+];
+
+async function revisionHarness() {
+  return createChromeHarness({
+    sessionData: { ...defaultSessionData, revisionPalette: REVISION_PALETTE_FIXTURE },
+  });
+}
+
+function sendRevisions(chrome, payload) {
+  chrome.sendFrameMessage({
+    type: "lavish:revisions",
+    artifact_load_token: chrome.artifactLoadToken(),
+    ...payload,
+  });
+}
+
+function revisionRows(chrome) {
+  return chrome.element("revisionsList").querySelectorAll(".revision-row");
+}
+
+test("an artifact that declares revisions gets a legend; one that declares none gets no button", async () => {
+  const chrome = await revisionHarness();
+
+  sendRevisions(chrome, { revisions: [], marks: [] });
+  assert.equal(chrome.element("revisionsWrap").hidden, true);
+
+  sendRevisions(chrome, {
+    revisions: [{ id: "r1", label: "Round 1", summary: "Tightened the pricing copy" }],
+    marks: [{ revision_id: "r1", selector: "#pricing", tag: "section", excerpt: "Pricing" }],
+  });
+
+  assert.equal(chrome.element("revisionsWrap").hidden, false);
+  assert.equal(chrome.element("revisionsCount").textContent, "1");
+  assert.equal(chrome.element("revisionsSummary").textContent, "1 revision · 1 marked block");
+  assert.equal(revisionRows(chrome).length, 1);
+});
+
+test("a reload that removed the registry clears the legend instead of leaving it standing", async () => {
+  const chrome = await revisionHarness();
+
+  sendRevisions(chrome, { revisions: [{ id: "r1", label: "Round 1" }], marks: [] });
+  assert.equal(chrome.element("revisionsWrap").hidden, false);
+
+  sendRevisions(chrome, { revisions: [], marks: [] });
+  assert.equal(chrome.element("revisionsWrap").hidden, true);
+  assert.equal(revisionRows(chrome).length, 0);
+});
+
+// Regression: the chrome rendered `raw.color` and `raw.border_style` after
+// checking only their shape, so an artifact could give every round the same
+// swatch and erase the one signal that separates them.
+test("swatches come from the server palette, not from what the artifact sent", async () => {
+  const chrome = await revisionHarness();
+
+  sendRevisions(chrome, {
+    revisions: [
+      { id: "r1", label: "Round 1", color: "#ff0000", border_style: "dotted", pattern: "dots" },
+      { id: "r2", label: "Round 2", color: "#ff0000", border_style: "dotted", pattern: "dots" },
+    ],
+    marks: [],
+  });
+
+  const swatches = revisionRows(chrome).map((row) => row.querySelectorAll(".revision-swatch")[0].style);
+  assert.deepEqual(
+    swatches.map((style) => [style.color, style.borderStyle]),
+    [
+      ["#0072b2", "solid"],
+      ["#d55e00", "dashed"],
+    ],
+  );
+});
+
+// Regression: identity fields were truncated to their budget before being
+// compared, so two distinct overlong ids collapsed into one legend row and an
+// overlong selector became a different valid selector pointing elsewhere.
+test("overlong ids and selectors are refused rather than shortened into the wrong thing", async () => {
+  const chrome = await revisionHarness();
+  const prefix = "r".repeat(60);
+
+  sendRevisions(chrome, {
+    revisions: [
+      { id: `${prefix}1`, label: "one" },
+      { id: `${prefix}2`, label: "two" },
+      { id: "ok", label: "kept" },
+    ],
+    marks: [
+      { revision_id: "ok", selector: `#${"a".repeat(400)}`, tag: "p", excerpt: "too long" },
+      { revision_id: "ok", selector: "#kept", tag: "p", excerpt: "fine" },
+    ],
+  });
+
+  assert.deepEqual(
+    revisionRows(chrome).map((row) => row.querySelectorAll(".revision-label")[0].textContent),
+    ["kept"],
+  );
+  assert.equal(chrome.element("revisionsSummary").textContent, "1 revision · 1 marked block");
+});
+
+test("Reveal walks the marked blocks one at a time through the existing reveal path", async () => {
+  const chrome = await revisionHarness();
+
+  sendRevisions(chrome, {
+    revisions: [{ id: "r1", label: "Round 1" }],
+    marks: [
+      { revision_id: "r1", selector: "#first", tag: "p", excerpt: "one" },
+      { revision_id: "r1", selector: "#second", tag: "p", excerpt: "two" },
+    ],
+  });
+
+  const revealed = () => chrome.postedToFrame.filter((message) => message.type === "lavish:revealElement");
+  const button = () => revisionRows(chrome)[0].querySelectorAll(".revision-reveal")[0];
+
+  assert.equal(button().textContent, "Reveal 1/2");
+  button().click();
+  assert.deepEqual(revealed().at(-1).selector, "#first");
+  assert.equal(button().textContent, "Reveal 2/2");
+  button().click();
+  assert.deepEqual(revealed().at(-1).selector, "#second");
+  assert.equal(button().textContent, "Reveal 1/2");
+});
+
+test("a mark naming an undeclared revision never reaches the legend", async () => {
+  const chrome = await revisionHarness();
+
+  sendRevisions(chrome, {
+    revisions: [{ id: "r1", label: "Round 1" }],
+    marks: [{ revision_id: "ghost", selector: "#somewhere", tag: "p", excerpt: "orphan" }],
+  });
+
+  assert.equal(chrome.element("revisionsSummary").textContent, "1 revision · 0 marked blocks");
+});
+
+// A node inside the queued log, as the log's delegated listeners see it: `closest` answers for
+// the classes of the bubble part the test names, carrying that bubble's index.
+function queuedLogNode(classes, index, props = {}) {
+  return {
+    ...props,
+    closest(selector) {
+      const wanted = String(selector).split(".").filter(Boolean);
+      return wanted.every((name) => classes.includes(name)) ? { dataset: { index: String(index) } } : null;
+    },
+  };
+}
+
+function queuedLogKey(chrome, key, index = 0) {
+  const event = {
+    key,
+    shiftKey: false,
+    isComposing: false,
+    target: queuedLogNode(["queued-edit-input"], index),
+    defaultPrevented: false,
+    propagationStopped: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation() {
+      this.propagationStopped = true;
+    },
+  };
+  chrome.element("queuedLog").dispatch("keydown", event);
+  // The log's listener runs first and the key bubbles on to the document unless it stops there.
+  if (!event.propagationStopped) chrome.dispatchDocumentKeydown({ key, target: event.target });
+  return event;
+}
+
+function typeIntoQueuedEdit(chrome, value, index = 0) {
+  chrome.element("queuedLog").dispatch("input", { target: queuedLogNode(["queued-edit-input"], index, { value }) });
+}
+
+function queueHeadingNote(chrome, prompt = "Make this heading bigger", selector = "main > h2") {
+  chrome.sendFrameMessage({ type: "lavish:queuePrompt", prompt: { prompt, selector, tag: "h2", text: "Pricing" } });
+}
+
+test("clicking a queued note opens it for editing and reveals its element", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome);
+
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+
+  assert.match(chrome.element("queuedLog").innerHTML, /class="queued-edit-input"[^>]*>Make this heading bigger</);
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(chrome.postedToFrame.filter((message) => message.type === "lavish:revealElement").at(-1)),
+    ),
+    { type: "lavish:revealElement", selector: "main > h2" },
+  );
+});
+
+test("the Enter that confirms an IME conversion in WebKit does not send the chat composer", async () => {
+  const calls = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      calls.push(url);
+      return { ok: true, json: async () => ({}) };
+    },
+  });
+  chrome.element("chatInput").value = "henkan";
+  const event = {
+    key: "Enter",
+    shiftKey: false,
+    isComposing: false,
+    keyCode: 229,
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+  };
+  chrome.element("chatInput").dispatch("keydown", event);
+  await flushPromises();
+
+  assert.equal(event.defaultPrevented, false);
+  assert.equal(chrome.element("chatInput").value, "henkan");
+  assert.equal(chrome.queued().length, 0);
+  assert.equal(calls.filter((url) => String(url).endsWith("/prompts")).length, 0);
+});
+
+test("saving an edited queued note rewrites it in place and keeps its identity", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome);
+  queueHeadingNote(chrome, "Tighten this copy", "main > p");
+  const [before] = chrome.queued();
+
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["queued-edit"], 0) });
+  typeIntoQueuedEdit(chrome, "Make this heading smaller");
+  const event = queuedLogKey(chrome, "Enter");
+
+  assert.equal(event.defaultPrevented, true);
+  const after = chrome.queued();
+  assert.deepEqual(
+    after.map((prompt) => prompt.prompt),
+    ["Make this heading smaller", "Tighten this copy"],
+  );
+  assert.equal(after[0].prompt_id, before.prompt_id);
+  assert.equal(after[0].selector, "main > h2");
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /queued-edit-input/);
+});
+
+test("cancelling an edit leaves the queued note untouched", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome);
+
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+  typeIntoQueuedEdit(chrome, "Something else");
+  queuedLogKey(chrome, "Escape");
+
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Make this heading bigger"],
+  );
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /queued-edit-input/);
+});
+
+test("saving a queued note with its words cleared removes it", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome);
+
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+  typeIntoQueuedEdit(chrome, "   ");
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["queued-edit-save"], 0) });
+
+  assert.deepEqual(chrome.queued(), []);
+});
+
+test("the artifact learns which elements carry a queued note, never the note itself", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome);
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: {
+      prompt: "Punchier",
+      selector: "main > p",
+      tag: "text",
+      text: "marketing site",
+      target: { type: "text-range", text: "marketing site", selector: "main > p" },
+    },
+  });
+
+  const anchors = chrome.postedToFrame.filter((message) => message.type === "lavish:queuedAnchors").at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(anchors)), { type: "lavish:queuedAnchors", selectors: ["main > h2"] });
+});
+
+// The artifact walks the list newest first, so a selector a newer note carries again must sit at
+// that newer note, after a selector queued in between; otherwise the in-between note would win.
+test("the artifact's queued-anchor list places each selector at its newest note", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome, "Make this heading bigger", "main > h2");
+  queueHeadingNote(chrome, "Make this heading blue", "main > h2:nth-of-type(2)");
+  queueHeadingNote(chrome, "Make this heading bold", "main > h2");
+
+  const anchors = chrome.postedToFrame.filter((message) => message.type === "lavish:queuedAnchors").at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(anchors.selectors)), ["main > h2:nth-of-type(2)", "main > h2"]);
+});
+
+test("clicking an annotated element in the artifact opens its queued note", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome, "First thought");
+  queueHeadingNote(chrome, "Tighten this copy", "main > p");
+  queueHeadingNote(chrome, "Second thought");
+
+  chrome.sendFrameMessage({ type: "lavish:editQueuedAnchor", selector: "main > h2" });
+
+  // The most recent note on the element is the one the reviewer is most likely revising.
+  assert.match(chrome.element("queuedLog").innerHTML, /class="queued-edit-input"[^>]*>Second thought</);
+  assert.equal(chrome.element("queuedLog").innerHTML.match(/queued-edit-input/g)?.length, 1);
+});
+
+test("Send delivers an open edit instead of the stale words", async () => {
+  const posts = [];
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url, init = {}) => {
+      posts.push({ url, body: init.body ? JSON.parse(init.body) : null });
+      return { ok: true };
+    },
+  });
+  queueHeadingNote(chrome);
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+  typeIntoQueuedEdit(chrome, "Make this heading smaller");
+
+  chrome.element("send").click();
+  chrome.sendSnapshot("uid=1 body");
+  await flushPromises();
+
+  assert.deepEqual(
+    posts[0].body.prompts.map((prompt) => prompt.prompt),
+    ["Make this heading smaller"],
+  );
+});
+
+test("a note that is already sending cannot be opened for editing", async () => {
+  const chrome = await createChromeHarness({ fetchImpl: () => new Promise(() => {}) });
+  queueHeadingNote(chrome);
+  chrome.element("send").click();
+
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+  chrome.sendFrameMessage({ type: "lavish:editQueuedAnchor", selector: "main > h2" });
+
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /queued-edit-input/);
+  // The element click falls back to the fresh card it would have opened without a queued note.
+  assert.deepEqual(JSON.parse(JSON.stringify(chrome.postedToFrame.at(-1))), {
+    type: "lavish:annotateElement",
+    selector: "main > h2",
+  });
+});
+
+test("Escape in the queued-note editor cancels the edit and leaves the phone sheet open", async () => {
+  const chrome = await createChromeHarness({ mobile: true });
+  chrome.element("panelHead").dispatch("click", {});
+  queueHeadingNote(chrome);
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+
+  queuedLogKey(chrome, "Escape");
+
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /queued-edit-input/);
+  assert.equal(sheetState(chrome).open, true);
+});
+
+test("a diagram node's note is found from any part of the node", async () => {
+  const chrome = await createChromeHarness();
+  const node = { type: "mermaid-node", diagramId: "mermaid-1", nodeId: "flowchart-A-0", label: "Start" };
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: {
+      prompt: "Rename this step",
+      selector: "g#flowchart-A-0 > span",
+      tag: "mermaid-node",
+      text: "Start",
+      target: { ...node, selector: "g#flowchart-A-0" },
+    },
+  });
+
+  const anchors = chrome.postedToFrame.filter((message) => message.type === "lavish:queuedAnchors").at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(anchors.selectors)), ["g#flowchart-A-0 > span", "g#flowchart-A-0"]);
+
+  chrome.sendFrameMessage({ type: "lavish:editQueuedAnchor", selector: "g#flowchart-A-0" });
+
+  assert.match(chrome.element("queuedLog").innerHTML, /class="queued-edit-input"[^>]*>Rename this step</);
+});
+
+test("a table cell's note tells the artifact only the exact element it was queued on", async () => {
+  const chrome = await createChromeHarness();
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: {
+      prompt: "Explain this app",
+      selector: "td:nth-of-type(3) > strong",
+      tag: "strong",
+      text: "Drive",
+      target: {
+        type: "table-cell",
+        selector: "td:nth-of-type(3)",
+        rowLabel: "Media",
+        columnLabel: "Evidence",
+      },
+    },
+  });
+
+  const anchors = chrome.postedToFrame.filter((message) => message.type === "lavish:queuedAnchors").at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(anchors.selectors)), ["td:nth-of-type(3) > strong"]);
+});
+
+test("a re-render while editing a queued note keeps the reviewer's caret and scroll", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome);
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+  const editor = chrome.element("queued-edit-input");
+  // Opening an edit starts at the end of its words.
+  assert.deepEqual([editor.selectionStart, editor.selectionEnd], [24, 24]);
+
+  typeIntoQueuedEdit(chrome, "Make this heading smaller");
+  editor.setSelectionRange(5, 9, "backward");
+  editor.scrollTop = 12;
+  queueHeadingNote(chrome, "Tighten this copy", "main > p");
+
+  assert.equal(chrome.focusLog.at(-1), "queued-edit-input");
+  assert.deepEqual([editor.selectionStart, editor.selectionEnd, editor.selectionDirection], [5, 9, "backward"]);
+  assert.equal(editor.scrollTop, 12);
+});
+
+test("a keyed replacement closes the open edit and hands its typed words back as unsent", async () => {
+  const chrome = await createChromeHarness();
+  const choice = (prompt, selector, text) => ({
+    type: "lavish:queuePrompt",
+    prompt: { prompt, selector, tag: "choice", text, _lavishQueueKey: "plan" },
+  });
+  chrome.sendFrameMessage(choice("Use plan A", "input#plan-a", "Plan A"));
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+  typeIntoQueuedEdit(chrome, "Use plan A, but cheaper");
+
+  chrome.sendFrameMessage(choice("Use plan B", "input#plan-b", "Plan B"));
+
+  assert.deepEqual(
+    chrome.queued().map((prompt) => [prompt.prompt, prompt.selector]),
+    [["Use plan B", "input#plan-b"]],
+  );
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /queued-edit-input/);
+  const notes = retiredDraftNotes(chrome);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].innerHTML, /Unsent annotation/);
+  assert.match(notes[0].innerHTML, /Use plan A, but cheaper/);
+});
+
+test("a keyed replacement of an untouched open edit leaves no unsent note", async () => {
+  const chrome = await createChromeHarness();
+  const choice = (prompt, selector, text) => ({
+    type: "lavish:queuePrompt",
+    prompt: { prompt, selector, tag: "choice", text, _lavishQueueKey: "plan" },
+  });
+  chrome.sendFrameMessage(choice("Use plan A", "input#plan-a", "Plan A"));
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+
+  chrome.sendFrameMessage(choice("Use plan B", "input#plan-b", "Plan B"));
+
+  assert.deepEqual(
+    chrome.queued().map((prompt) => prompt.prompt),
+    ["Use plan B"],
+  );
+  assert.doesNotMatch(chrome.element("queuedLog").innerHTML, /queued-edit-input/);
+  assert.equal(retiredDraftNotes(chrome).length, 0);
+});
+
+// Delivery acks (docs/delivery-acks.md): each sent bubble carries a receipt row derived from the
+// entry's stamps and, before Seen, from the live presence the chrome already holds.
+
+function receiptSteps(html) {
+  return [...String(html).matchAll(/class="receipt-step( is-done)?"/g)].map((match) => Boolean(match[1]));
+}
+
+function receiptNote(html) {
+  const match = String(html).match(/<span class="receipt-note">([^<]*)<\/span>/);
+  return match ? match[1] : "";
+}
+
+test("a sent bubble's receipt follows the entry's seen, working, and done stamps", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: {
+      ...defaultSessionData,
+      initialChat: [
+        { role: "user", kind: "message", text: "Sent only" },
+        {
+          role: "user",
+          kind: "message",
+          text: "Seen and working",
+          delivered_at: "2026-10-04T10:00:00.000Z",
+          delivered_seq: 1,
+          working_at: "2026-10-04T10:00:05.000Z",
+        },
+        {
+          role: "user",
+          kind: "message",
+          text: "Answered without an edit",
+          delivered_at: "2026-10-04T10:00:00.000Z",
+          delivered_seq: 1,
+          done_at: "2026-10-04T10:01:00.000Z",
+        },
+        { role: "agent", text: "Reply", html: "<p>Reply</p>" },
+      ],
+    },
+  });
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles.length, 4);
+  assert.deepEqual(receiptSteps(bubbles[0].innerHTML), [false, false, false]);
+  assert.equal(receiptNote(bubbles[0].innerHTML), "No agent is listening");
+  assert.deepEqual(receiptSteps(bubbles[1].innerHTML), [true, true, false]);
+  assert.equal(receiptNote(bubbles[1].innerHTML), "");
+  assert.deepEqual(receiptSteps(bubbles[2].innerHTML), [true, false, true]);
+  assert.equal(receiptNote(bubbles[2].innerHTML), "");
+  assert.deepEqual(receiptSteps(bubbles[3].innerHTML), [], "agent bubbles carry no receipt");
+  const seenAt = new Date("2026-10-04T10:00:00.000Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  assert.ok(bubbles[1].innerHTML.includes(`title="Seen ${seenAt}"`), "a lit step names its time");
+  assert.ok(bubbles[1].innerHTML.includes(`aria-label="Seen ${seenAt}"`), "and says it to screen readers");
+  assert.ok(bubbles[1].innerHTML.includes('aria-label="Done: not yet"'), "an unlit step still names itself");
+  // The glyphs are the Telegram ack protocol's: eyes, tools, check.
+  assert.match(bubbles[1].innerHTML, /<span class="receipt-step is-done"[^>]*>👀<\/span>/);
+  assert.match(bubbles[1].innerHTML, /<span class="receipt-step is-done"[^>]*>🛠️<\/span>/);
+  assert.match(bubbles[1].innerHTML, /<span class="receipt-step"[^>]*>✅<\/span>/);
+});
+
+test("an unseen bubble's receipt names the live presence and re-renders when it changes", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: {
+      ...defaultSessionData,
+      initialChat: [
+        { role: "user", kind: "message", text: "Waiting" },
+        { role: "user", kind: "message", text: "Seen", delivered_at: "2026-10-04T10:00:00.000Z", delivered_seq: 1 },
+      ],
+    },
+  });
+  const bubbles = chrome.element("chatLog").children;
+  const seenHtml = bubbles[1].innerHTML;
+  const presence = (data) => chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify(data) });
+
+  presence({ state: "working", mode: "agent-busy" });
+  assert.equal(receiptNote(bubbles[0].innerHTML), "Agent is busy; delivered on its next poll");
+  presence({ state: "listening", mode: "external-listener" });
+  assert.equal(receiptNote(bubbles[0].innerHTML), "Agent is busy; delivered on its next poll");
+  presence({ state: "listening", mode: "agent-listener" });
+  assert.equal(receiptNote(bubbles[0].innerHTML), "Delivering");
+  presence({ state: "waiting" });
+  assert.equal(receiptNote(bubbles[0].innerHTML), "No agent is listening");
+  assert.equal(bubbles[1].innerHTML, seenHtml, "a seen bubble does not depend on presence");
+});
+
+test("a presence change leaves an unseen bubble's expired image placeholder in place", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: {
+      ...defaultSessionData,
+      initialChat: [{ role: "user", kind: "message", text: "See image", attachments: [{ id: "a1", name: "ref.png" }] }],
+    },
+  });
+  const chatLog = chrome.element("chatLog");
+  const [bubble] = chatLog.children;
+  const image = chrome.element("unseen-bubble-image");
+  image.tagName = "IMG";
+  image.className = "bubble-attachment";
+  image.alt = "ref.png";
+  bubble.appendChild(image);
+  chatLog.dispatch("error", { target: image });
+  assert.equal(bubble.children[0].textContent, "Image expired");
+
+  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "working" }) });
+  assert.equal(receiptNote(bubble.innerHTML), "Agent is busy; delivered on its next poll");
+  assert.equal(bubble.children[0]?.textContent, "Image expired", "the placeholder is not rebuilt into an image");
+});
+
+test("a chat-sync that stamps a note re-renders its receipt", async () => {
+  const entry = { role: "user", kind: "message", text: "Make it blue", prompt_id: "p-1" };
+  const chrome = await createChromeHarness({
+    sessionData: { ...defaultSessionData, initialChat: [entry], initialChatRevision: 1 },
+  });
+  assert.deepEqual(receiptSteps(chrome.element("chatLog").children[0].innerHTML), [false, false, false]);
+
+  chrome.eventSource().listeners.get("chat-sync")({
+    data: JSON.stringify({
+      chat: [{ ...entry, delivered_at: "2026-10-04T10:00:00.000Z", delivered_seq: 1 }],
+      chat_revision: 2,
+    }),
+  });
+  const seen = chrome.element("chatLog").children[0].innerHTML;
+  assert.deepEqual(receiptSteps(seen), [true, false, false]);
+  assert.equal(receiptNote(seen), "");
+});
+
+test("a transcript entry from before receipts renders no receipt and ignores presence", async () => {
+  const chrome = await createChromeHarness({
+    sessionData: {
+      ...defaultSessionData,
+      initialChat: [
+        { role: "user", kind: "message", text: "Old note", receipt: "none" },
+        { role: "user", kind: "message", text: "New note" },
+      ],
+    },
+  });
+  const bubbles = chrome.element("chatLog").children;
+  assert.equal(bubbles[0].innerHTML, '<small>You</small><div class="bubble-text">Old note</div>');
+  assert.deepEqual(receiptSteps(bubbles[1].innerHTML), [false, false, false]);
+  chrome.eventSource().listeners.get("agent-presence")({ data: JSON.stringify({ state: "working" }) });
+  assert.equal(bubbles[0].innerHTML, '<small>You</small><div class="bubble-text">Old note</div>');
+  assert.equal(receiptNote(bubbles[1].innerHTML), "Agent is busy; delivered on its next poll");
+});
+
+async function whiteboardInitWithLibraries({ librariesResponse, sourcesVersion }) {
+  const chrome = await createChromeHarness({
+    fetchImpl: async (url) => {
+      if (String(url).includes("/whiteboard-libraries")) return librariesResponse();
+      if (String(url).includes("/mermaid-sources")) {
+        return {
+          ok: true,
+          json: async () => ({
+            sources: [{ index: 0, source: "flowchart TD\n%% lavish-icon A sys/Queue\nA-->B", hash: "hash" }],
+            ...(sourcesVersion ? { libraries_version: sourcesVersion } : {}),
+          }),
+        };
+      }
+      return whiteboardFetch(String(url));
+    },
+  });
+  const inline = await initializeInlineWhiteboard(chrome);
+  const init = inline.posted.find((message) => message.type === "lavish-whiteboard:init");
+  assert.ok(init, "the whiteboard frame was initialized");
+  return init;
+}
+
+test("whiteboard init flags libraries that changed between the libraries and sources reads", async () => {
+  const libraries = [{ id: "sys", items: [] }];
+  const matching = await whiteboardInitWithLibraries({
+    librariesResponse: () => ({ ok: true, json: async () => ({ libraries, version: "v1" }) }),
+    sourcesVersion: "v1",
+  });
+  assert.equal(matching.librariesUnavailable, false);
+  assert.equal(JSON.stringify(matching.libraries), JSON.stringify(libraries));
+
+  // A library file was added or replaced after the libraries read but before
+  // the sources read: the frame would draw old items under the new hash.
+  const raced = await whiteboardInitWithLibraries({
+    librariesResponse: () => ({ ok: true, json: async () => ({ libraries, version: "v1" }) }),
+    sourcesVersion: "v2",
+  });
+  assert.equal(raced.librariesUnavailable, true);
+
+  const failed = await whiteboardInitWithLibraries({
+    librariesResponse: () => ({ ok: false, json: async () => ({}) }),
+    sourcesVersion: "v1",
+  });
+  assert.equal(failed.librariesUnavailable, true);
+  assert.equal(JSON.stringify(failed.libraries), "[]");
+});
+
+// A selector past the 240/300-char caps that table-cell.js and layout-warnings.js put on
+// their own target fields still anchors in full: the queued-anchor list and the reopen lookup
+// use `prompt.selector`, which the chrome never shortens.
+test("a queued note with a very long selector is announced and reopened by its full selector", async () => {
+  const chrome = await createChromeHarness();
+  const selector = "html > body > " + Array.from({ length: 120 }, () => "div").join(" > ") + " > td";
+  assert.ok(selector.length > 512);
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: {
+      prompt: "Fix this cell",
+      selector,
+      tag: "td",
+      text: "42",
+      target: { type: "table-cell", selector: selector.slice(0, 240), rowLabel: "", columnLabel: "", text: "42" },
+    },
+  });
+
+  const anchors = chrome.postedToFrame.filter((message) => message.type === "lavish:queuedAnchors").at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(anchors)).selectors, [selector]);
+
+  chrome.sendFrameMessage({ type: "lavish:editQueuedAnchor", selector });
+  assert.match(chrome.element("queuedLog").innerHTML, /class="queued-edit-input"[^>]*>Fix this cell</);
+});
+
+// ---- Desktop conversation panel collapse ----
+
+function sidebarState(chrome) {
+  const toggle = chrome.element("sidebarToggle");
+  const count = chrome.element("sidebarToggleCount");
+  return {
+    collapsed: chrome.element("body").classList.contains("panel-collapsed"),
+    expanded: toggle["aria-expanded"],
+    label: toggle["aria-label"],
+    title: toggle.title,
+    unread: toggle.classList.contains("is-unread"),
+    count: count.hidden ? null : count.textContent,
+    stored: chrome.localStore.get("lavish-axi:panel-collapsed") || null,
+  };
+}
+
+test("desktop sidebar toggle hides and restores the conversation panel", async () => {
+  const chrome = await createChromeHarness();
+
+  const open = sidebarState(chrome);
+  assert.equal(open.collapsed, false);
+  assert.equal(open.expanded, "true");
+  assert.equal(open.label, "Hide conversation");
+  assert.equal(open.title, "Hide conversation");
+  assert.equal(open.count, null);
+
+  chrome.element("sidebarToggle").dispatch("click", {});
+  const collapsed = sidebarState(chrome);
+  assert.equal(collapsed.collapsed, true);
+  assert.equal(collapsed.expanded, "false");
+  assert.equal(collapsed.label, "Show conversation");
+  // The preference is the viewer's, not the review's: one key shared by every session.
+  assert.equal(collapsed.stored, "1");
+  assert.equal(chrome.storage.has("lavish-axi:panel-collapsed"), false, "never per-tab sessionStorage");
+
+  chrome.element("sidebarToggle").dispatch("click", {});
+  const reopened = sidebarState(chrome);
+  assert.equal(reopened.collapsed, false);
+  assert.equal(reopened.expanded, "true");
+  assert.equal(reopened.stored, null);
+});
+
+test("a collapsed panel stays collapsed across a chrome reload and across sessions", async () => {
+  const localStore = new Map([["lavish-axi:panel-collapsed", "1"]]);
+  const chrome = await createChromeHarness({
+    localStore,
+    sessionData: { ...defaultSessionData, key: "another-review" },
+  });
+
+  const state = sidebarState(chrome);
+  assert.equal(state.collapsed, true);
+  assert.equal(state.expanded, "false");
+  assert.equal(state.label, "Show conversation");
+});
+
+test("the sidebar toggle still works when the browser refuses localStorage", async () => {
+  const chrome = await createChromeHarness({ localStorageThrows: true });
+
+  assert.equal(sidebarState(chrome).collapsed, false);
+  chrome.element("sidebarToggle").dispatch("click", {});
+  assert.equal(sidebarState(chrome).collapsed, true);
+  chrome.element("sidebarToggle").dispatch("click", {});
+  assert.equal(sidebarState(chrome).collapsed, false);
+});
+
+test("collapsing the panel moves focus out of it to the toggle", async () => {
+  const chrome = await createChromeHarness();
+  const input = chrome.element("chatInput");
+  input.parentElement = chrome.element("panel");
+  input.focus();
+
+  chrome.element("sidebarToggle").dispatch("click", {});
+  assert.equal(chrome.focusLog.at(-1), "sidebarToggle");
+});
+
+test("a collapsed toggle reports queued notes and unseen agent replies", async () => {
+  const chrome = await createChromeHarness();
+  chrome.element("sidebarToggle").dispatch("click", {});
+
+  // A reply that lands while the panel is hidden marks the toggle until the panel opens.
+  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "Renamed the payment step." }) });
+  let state = sidebarState(chrome);
+  assert.equal(state.unread, true);
+  assert.equal(state.label, "Show conversation (new reply)");
+
+  // Queued work outranks the unread marker: it is what the user still has to send.
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Call this Payment method", selector: "h2", tag: "element", text: "Payment" },
+  });
+  state = sidebarState(chrome);
+  assert.equal(state.count, "1");
+  assert.equal(state.unread, false);
+  assert.equal(state.label, "Show conversation (1 queued)");
+
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: { prompt: "Drop the map preview", selector: "p", tag: "element", text: "Autofill" },
+  });
+  assert.equal(sidebarState(chrome).count, "2");
+
+  // Opening the panel shows both, so neither marker is owed any more.
+  chrome.element("sidebarToggle").dispatch("click", {});
+  state = sidebarState(chrome);
+  assert.equal(state.count, null);
+  assert.equal(state.unread, false);
+  assert.equal(state.label, "Hide conversation");
+
+  // And collapsing again does not resurrect the reply that was already seen.
+  chrome.element("sidebarToggle").dispatch("click", {});
+  assert.equal(sidebarState(chrome).unread, false);
+});
+
+test("clicking an annotated element while the panel is collapsed reopens it to edit the note", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome, "Shorter heading");
+  chrome.element("sidebarToggle").dispatch("click", {});
+  assert.equal(sidebarState(chrome).collapsed, true);
+
+  chrome.sendFrameMessage({ type: "lavish:editQueuedAnchor", selector: "main > h2" });
+
+  const state = sidebarState(chrome);
+  assert.equal(state.collapsed, false);
+  assert.equal(state.expanded, "true");
+  assert.equal(state.stored, null);
+  assert.match(chrome.element("queuedLog").innerHTML, /class="queued-edit-input"[^>]*>Shorter heading</);
+});
+
+test("clicking the element of a note already being edited reopens the collapsed panel to that edit", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome, "Shorter heading");
+  chrome.element("queuedLog").dispatch("click", { target: queuedLogNode(["bubble", "queued"], 0) });
+  typeIntoQueuedEdit(chrome, "Much shorter heading");
+  chrome.element("sidebarToggle").dispatch("click", {});
+  assert.equal(sidebarState(chrome).collapsed, true);
+
+  chrome.sendFrameMessage({ type: "lavish:editQueuedAnchor", selector: "main > h2" });
+
+  assert.equal(sidebarState(chrome).collapsed, false);
+  assert.equal(chrome.focusLog.at(-1), "queued-edit-input");
+  assert.match(chrome.element("queuedLog").innerHTML, /class="queued-edit-input"[^>]*>Much shorter heading</);
+});
+
+test("an expanded desktop panel never marks a reply as unread", async () => {
+  const chrome = await createChromeHarness();
+  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "Done." }) });
+  chrome.element("sidebarToggle").dispatch("click", {});
+  assert.equal(sidebarState(chrome).unread, false);
+});
+
+test("the stored desktop collapse never hides the phone sheet", async () => {
+  const localStore = new Map([["lavish-axi:panel-collapsed", "1"]]);
+  const chrome = await createChromeHarness({ mobile: true, localStore });
+
+  assert.equal(sidebarState(chrome).collapsed, false, "phone width keeps its own dock");
+  assert.equal(chrome.element("body").classList.contains("sheet-open"), false);
+
+  // Widening the window past the breakpoint restores the viewer's desktop preference...
+  chrome.setMobile(false);
+  assert.equal(sidebarState(chrome).collapsed, true);
+  // ...and narrowing it again hands the conversation back to the sheet.
+  chrome.setMobile(true);
+  assert.equal(sidebarState(chrome).collapsed, false);
+  assert.equal(sidebarState(chrome).stored, "1", "crossing the breakpoint does not rewrite the preference");
+});
+
+// ---- Tab title and icon from the artifact (lavish:documentMeta) ----
+
+const PAGE_ICON = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><circle r='4'/></svg>";
+
+async function sendDocumentMeta(chrome, meta, { token = chrome.artifactLoadToken() } = {}) {
+  chrome.sendFrameMessage({ type: "lavish:documentMeta", artifact_load_token: token, ...meta });
+}
+
+test("a page can set the tab title and icon after it loaded", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  assert.deepEqual(chrome.tab(), { title: "Plan \u00b7 Lavish", icon: SERVED_TAB_ICON });
+  await sendDocumentMeta(chrome, { title: "(2) Agent canvas", icon: PAGE_ICON });
+  assert.deepEqual(chrome.tab(), { title: "(2) Agent canvas \u00b7 Lavish", icon: PAGE_ICON });
+});
+
+test("a field the page leaves out stays as it was", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  await sendDocumentMeta(chrome, { title: "Only title" });
+  assert.deepEqual(chrome.tab(), { title: "Only title \u00b7 Lavish", icon: SERVED_TAB_ICON });
+  await sendDocumentMeta(chrome, { icon: PAGE_ICON });
+  assert.deepEqual(chrome.tab(), { title: "Only title \u00b7 Lavish", icon: PAGE_ICON });
+});
+
+test("null puts back the title and icon the tab loaded with", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  await sendDocumentMeta(chrome, { title: "Changed", icon: PAGE_ICON });
+  await sendDocumentMeta(chrome, { title: null, icon: null });
+  assert.deepEqual(chrome.tab(), { title: "Plan \u00b7 Lavish", icon: SERVED_TAB_ICON });
+});
+
+test("the tab title is flattened, trimmed and capped; a blank one restores the load-time title", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  await sendDocumentMeta(chrome, { title: "  two\n\tlines\u0000 here  " });
+  assert.equal(chrome.tab().title, "two lines here \u00b7 Lavish");
+  await sendDocumentMeta(chrome, { title: "x".repeat(500) });
+  assert.equal(chrome.tab().title, "x".repeat(120) + " \u00b7 Lavish");
+  await sendDocumentMeta(chrome, { title: " \n " });
+  assert.equal(chrome.tab().title, "Plan \u00b7 Lavish");
+});
+
+for (const [label, icon] of [
+  ["an http URL", "http://example.com/i.svg"],
+  ["an https URL", "https://example.com/i.svg"],
+  ["a png data URL", "data:image/png;base64,AAAA"],
+  ["a javascript URL", "javascript:alert(1)"],
+  ["a non-string", { href: PAGE_ICON }],
+  ["an oversized SVG", "data:image/svg+xml," + "a".repeat(8192)],
+]) {
+  test(`the tab icon refuses ${label}`, async () => {
+    const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+    await sendDocumentMeta(chrome, { icon, title: "still applies" });
+    assert.deepEqual(chrome.tab(), { title: "still applies \u00b7 Lavish", icon: SERVED_TAB_ICON });
+  });
+}
+
+test("the tab icon accepts an SVG data URL at the size cap", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  const icon = "data:image/svg+xml,".padEnd(8192, "a");
+  await sendDocumentMeta(chrome, { icon });
+  assert.equal(chrome.tab().icon, icon);
+});
+
+test("a document-meta message without the current load token is ignored", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  await sendDocumentMeta(chrome, { title: "stale", icon: PAGE_ICON }, { token: "an-old-load" });
+  await sendDocumentMeta(chrome, { title: "tokenless" }, { token: "" });
+  assert.deepEqual(chrome.tab(), { title: "Plan \u00b7 Lavish", icon: SERVED_TAB_ICON });
+});
+
+test("a window that is not the artifact frame cannot set the tab", async () => {
+  const chrome = await createChromeHarness({ artifactSrc: "/artifact/abc/index.html" });
+  const foreign = chrome.createForeignWindow();
+  for (const handler of chrome.messageHandlers()) {
+    handler({
+      source: foreign.source,
+      data: { type: "lavish:documentMeta", artifact_load_token: chrome.artifactLoadToken(), title: "spoof" },
+    });
+  }
+  assert.equal(chrome.tab().title, "Plan \u00b7 Lavish");
 });

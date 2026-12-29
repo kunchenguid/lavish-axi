@@ -1,5 +1,310 @@
 # Changelog
 
+## [0.1.104](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.103...lavish-axi-v0.1.104) (2026-12-24)
+
+
+### Bug Fixes
+
+* **chrome:** let the artifact follow the system color scheme ([#545](https://github.com/kunchenguid/lavish-axi/issues/545)) ([6e34d63](https://github.com/kunchenguid/lavish-axi/commit/6e34d63a4a0ae0baa2ff622a1bde8f9846339257))
+
+## [0.1.103](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.102...lavish-axi-v0.1.103) (2026-12-22)
+
+
+### Features
+
+* **server:** add LAVISH_AXI_ALLOW_FRAMING for reverse-proxy framing ([#543](https://github.com/kunchenguid/lavish-axi/issues/543)) ([f50f55e](https://github.com/kunchenguid/lavish-axi/commit/f50f55e7e62ece1aa044c48d27dd626d8bea9d76)), closes [#383](https://github.com/kunchenguid/lavish-axi/issues/383)
+
+
+### Bug Fixes
+
+* keep the newest revision rounds in the Revisions legend ([#539](https://github.com/kunchenguid/lavish-axi/issues/539)) ([eee6367](https://github.com/kunchenguid/lavish-axi/commit/eee6367068ac283a1c9cfc9af7d822fba76097cd))
+
+## [0.1.102](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.101...lavish-axi-v0.1.102) (2026-12-20)
+
+
+### Bug Fixes
+
+* **review:** keep stale layout selections from blocking feedback ([#534](https://github.com/kunchenguid/lavish-axi/issues/534)) ([dcf79ba](https://github.com/kunchenguid/lavish-axi/commit/dcf79bab93aa990ddf388736ec92c775ce7ff2d7))
+* **server:** keep reviews open when Tailscale times out ([#535](https://github.com/kunchenguid/lavish-axi/issues/535)) ([fabe952](https://github.com/kunchenguid/lavish-axi/commit/fabe9521027f0425e7a22348910c33187bf88b91))
+
+## [0.1.101](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.100...lavish-axi-v0.1.101) (2026-12-18)
+
+
+### Bug Fixes
+
+* **session:** keep lone surrogates out of persisted snapshot text ([#532](https://github.com/kunchenguid/lavish-axi/issues/532)) ([6a03f33](https://github.com/kunchenguid/lavish-axi/commit/6a03f33c0d4e932f601948aaf93a1ccb4180979d))
+
+## [0.1.100](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.99...lavish-axi-v0.1.100) (2026-11-27)
+
+
+### Features
+
+* **server:** support public session URL origins ([#514](https://github.com/kunchenguid/lavish-axi/issues/514)) ([0159b44](https://github.com/kunchenguid/lavish-axi/commit/0159b443b7f999ac09f0aa2605e3a1d9ced81e6e))
+
+## [0.1.99](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.98...lavish-axi-v0.1.99) (2026-11-26)
+
+
+### Bug Fixes
+
+* **cli:** discover the server on loopback only unless the interface sweep is enabled ([#515](https://github.com/kunchenguid/lavish-axi/issues/515)) ([8d02fc3](https://github.com/kunchenguid/lavish-axi/commit/8d02fc36967406eb88f20240dcfcdbed3878d016))
+
+## [0.1.98](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.97...lavish-axi-v0.1.98) (2026-11-17)
+
+
+### Bug Fixes
+
+* **cli:** run the shared server from the state dir, not the caller's folder ([#497](https://github.com/kunchenguid/lavish-axi/issues/497)) ([589681f](https://github.com/kunchenguid/lavish-axi/commit/589681fe1e85f365c8f0747202f8d40fb606e13a))
+* **cli:** stop discovery from retiring the kept server through a proxy alias ([#503](https://github.com/kunchenguid/lavish-axi/issues/503)) ([d0c1667](https://github.com/kunchenguid/lavish-axi/commit/d0c166703d8f18567751a0af48da8071e7b5c923))
+* **server:** ignore HTML comments when reading the artifact title ([#501](https://github.com/kunchenguid/lavish-axi/issues/501)) ([fa70396](https://github.com/kunchenguid/lavish-axi/commit/fa70396c75a6b792be859e036984fcfd6ace9792))
+
+## [0.1.97](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.96...lavish-axi-v0.1.97) (2026-11-13)
+
+
+### Bug Fixes
+
+* **sdk:** keep annotation selectors unique so a click reopens only its own queued note ([#493](https://github.com/kunchenguid/lavish-axi/issues/493)) ([d331d40](https://github.com/kunchenguid/lavish-axi/commit/d331d40561ed2dfac878526e18c6a36c10219bb9))
+* **sdk:** place the reveal marker on the settled target after the smooth scroll ([#491](https://github.com/kunchenguid/lavish-axi/issues/491)) ([b184b58](https://github.com/kunchenguid/lavish-axi/commit/b184b5804e24b9edf618ac8a1c59308a9a2dc8d8))
+
+## [0.1.96](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.95...lavish-axi-v0.1.96) (2026-10-29)
+
+
+### Bug Fixes
+
+* **server:** inject the SDK at the parser-reported body end tag ([#472](https://github.com/kunchenguid/lavish-axi/issues/472)) ([5696b36](https://github.com/kunchenguid/lavish-axi/commit/5696b369d63944e32abb1929681670c21400473d)), closes [#471](https://github.com/kunchenguid/lavish-axi/issues/471)
+* skip unresolved Tailscale binaries before probing ([#467](https://github.com/kunchenguid/lavish-axi/issues/467)) ([3472c71](https://github.com/kunchenguid/lavish-axi/commit/3472c71844d945f4cb5d8a7a7e4b5bc060c192aa))
+
+## [0.1.95](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.94...lavish-axi-v0.1.95) (2026-10-28)
+
+
+### Bug Fixes
+
+* **chrome:** warn that unsent answers stay in their own tab before takeover and on empty Send ([#464](https://github.com/kunchenguid/lavish-axi/issues/464)) ([741ea83](https://github.com/kunchenguid/lavish-axi/commit/741ea8390fed0e56922ef338c274565659dc526d))
+
+## [0.1.94](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.93...lavish-axi-v0.1.94) (2026-10-26)
+
+
+### Features
+
+* **chrome:** collapsible conversation sidebar on desktop ([#462](https://github.com/kunchenguid/lavish-axi/issues/462), port of [#455](https://github.com/kunchenguid/lavish-axi/issues/455)) ([94b9493](https://github.com/kunchenguid/lavish-axi/commit/94b949350c1a26893834527a370f069f97997be0))
+* **chrome:** let the artifact update the tab title and icon live ([#458](https://github.com/kunchenguid/lavish-axi/issues/458)) ([0e2d3de](https://github.com/kunchenguid/lavish-axi/commit/0e2d3dec750fe3b6d1d8a8f31e996e0dc2b58220))
+
+## [0.1.93](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.92...lavish-axi-v0.1.93) (2026-10-24)
+
+
+### Bug Fixes
+
+* **artifact-sdk:** stop artifact key handlers from cancelling annotation typing ([#452](https://github.com/kunchenguid/lavish-axi/issues/452)) ([83ec776](https://github.com/kunchenguid/lavish-axi/commit/83ec77686f2eeb94ed29554bd0c02bd042d648b5))
+* **chrome:** navigate the artifact frame only from replaceArtifactFrame ([#453](https://github.com/kunchenguid/lavish-axi/issues/453)) ([8908c07](https://github.com/kunchenguid/lavish-axi/commit/8908c0772af62051c5c74ef75d347fea8ae5aea1)), closes [#451](https://github.com/kunchenguid/lavish-axi/issues/451)
+
+## [0.1.92](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.91...lavish-axi-v0.1.92) (2026-10-22)
+
+
+### Bug Fixes
+
+* **design-reference:** correct claim that Lavish serves files unmodified ([#449](https://github.com/kunchenguid/lavish-axi/issues/449)) ([8f71a85](https://github.com/kunchenguid/lavish-axi/commit/8f71a854a50a570d076c0b1321708e307bb9aeab))
+
+## [0.1.91](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.90...lavish-axi-v0.1.91) (2026-10-21)
+
+
+### Bug Fixes
+
+* **chrome:** name End session in the empty Send & End hint ([#441](https://github.com/kunchenguid/lavish-axi/issues/441)) ([c3f42c6](https://github.com/kunchenguid/lavish-axi/commit/c3f42c62dab7ae8b4d0c9a8c74c89cdff2c5f489))
+* **cli:** name LAVISH_AXI_ALLOWED_HOSTS in the home help ([#438](https://github.com/kunchenguid/lavish-axi/issues/438)) ([a20e8dd](https://github.com/kunchenguid/lavish-axi/commit/a20e8dd3aa3f07153c59a5c4f320a595e94172d8))
+
+## [0.1.90](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.89...lavish-axi-v0.1.90) (2026-10-18)
+
+
+### Features
+
+* **server:** make the browser-disconnect grace configurable ([#433](https://github.com/kunchenguid/lavish-axi/issues/433)) ([1ea519f](https://github.com/kunchenguid/lavish-axi/commit/1ea519f41b2b6c039f9b2410216503f9e64038f5))
+
+## [0.1.89](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.88...lavish-axi-v0.1.89) (2026-10-15)
+
+
+### Bug Fixes
+
+* ignore the enter that confirms an ime conversion ([#424](https://github.com/kunchenguid/lavish-axi/issues/424)) ([9bdc01e](https://github.com/kunchenguid/lavish-axi/commit/9bdc01e2e124fa7e2f7dbe71e2027fdfa9a1538c))
+
+## [0.1.88](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.87...lavish-axi-v0.1.88) (2026-10-13)
+
+
+### Bug Fixes
+
+* **sdk:** follow links on Cmd-click only on macOS, Ctrl-click elsewhere ([#422](https://github.com/kunchenguid/lavish-axi/issues/422)) ([7cc7a4d](https://github.com/kunchenguid/lavish-axi/commit/7cc7a4d91f0ac160a6ab42db90f2120c977afd01))
+
+## [0.1.87](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.86...lavish-axi-v0.1.87) (2026-10-12)
+
+
+### Bug Fixes
+
+* **cli:** adopt a running server that is newer than the CLI ([#416](https://github.com/kunchenguid/lavish-axi/issues/416)) ([da556d8](https://github.com/kunchenguid/lavish-axi/commit/da556d8ef2f4a0e37650f5a7763bcd8f2278a7ce))
+
+## [0.1.86](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.85...lavish-axi-v0.1.86) (2026-10-10)
+
+
+### Features
+
+* **sdk:** let artifacts declare their initial annotation mode ([#413](https://github.com/kunchenguid/lavish-axi/issues/413)) ([fac7c00](https://github.com/kunchenguid/lavish-axi/commit/fac7c000c4dd1cb7316fcb89dc23ed7cc1d73907))
+
+## [0.1.85](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.84...lavish-axi-v0.1.85) (2026-10-09)
+
+
+### Features
+
+* **whiteboard:** load user Excalidraw libraries and render library icon nodes ([#410](https://github.com/kunchenguid/lavish-axi/issues/410)) ([57d9a2b](https://github.com/kunchenguid/lavish-axi/commit/57d9a2bc8cdfcfda0f21bde5a5b615965999dbd5))
+
+## [0.1.84](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.83...lavish-axi-v0.1.84) (2026-10-07)
+
+
+### Bug Fixes
+
+* **server:** constrain sessions and assets to HTML artifact trees ([#406](https://github.com/kunchenguid/lavish-axi/issues/406)) ([ca8ca78](https://github.com/kunchenguid/lavish-axi/commit/ca8ca78f88ab5ef6a86cadda731af3f4425c9296))
+
+## [0.1.83](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.82...lavish-axi-v0.1.83) (2026-10-06)
+
+
+### Features
+
+* **chrome:** per-note emoji delivery receipts (seen, working, done) ([#400](https://github.com/kunchenguid/lavish-axi/issues/400)) ([cd202ac](https://github.com/kunchenguid/lavish-axi/commit/cd202acec10daa8241de99051b9b563f8ac979ce))
+* **sdk:** Ctrl/Cmd-click follows a link in annotate mode ([#399](https://github.com/kunchenguid/lavish-axi/issues/399)) ([8c12ff2](https://github.com/kunchenguid/lavish-axi/commit/8c12ff268f7814f0ee944a20b3d656d3caeef750))
+
+## [0.1.82](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.81...lavish-axi-v0.1.82) (2026-10-04)
+
+
+### Bug Fixes
+
+* **sdk:** let interactive ARIA widgets pass through annotation ([#397](https://github.com/kunchenguid/lavish-axi/issues/397)) ([2ca57dd](https://github.com/kunchenguid/lavish-axi/commit/2ca57ddf12101fd561f6bf75c7cb6e0856c14cd5)), closes [#94](https://github.com/kunchenguid/lavish-axi/issues/94)
+
+## [0.1.81](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.80...lavish-axi-v0.1.81) (2026-10-03)
+
+
+### Features
+
+* **chrome:** edit queued annotations in place ([#394](https://github.com/kunchenguid/lavish-axi/issues/394)) ([5f0be78](https://github.com/kunchenguid/lavish-axi/commit/5f0be78ff9efa0e25a1bdc1bebd4bdce2aae047d))
+
+## [0.1.80](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.79...lavish-axi-v0.1.80) (2026-09-29)
+
+
+### Features
+
+* **cli:** add a reply command with server acceptance receipt ([#392](https://github.com/kunchenguid/lavish-axi/issues/392)) ([ae66e1a](https://github.com/kunchenguid/lavish-axi/commit/ae66e1ad082b192930f19800ad56d4d322f577e4))
+
+## [0.1.79](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.78...lavish-axi-v0.1.79) (2026-09-25)
+
+
+### Features
+
+* add standalone answer copying to input playbook ([#377](https://github.com/kunchenguid/lavish-axi/issues/377)) ([f4ed5ff](https://github.com/kunchenguid/lavish-axi/commit/f4ed5ff63e8a76eb86190ce944499fd67ecff455))
+
+## [0.1.78](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.77...lavish-axi-v0.1.78) (2026-09-23)
+
+
+### Bug Fixes
+
+* keep one review server reachable across network changes ([#374](https://github.com/kunchenguid/lavish-axi/issues/374)) ([edc0607](https://github.com/kunchenguid/lavish-axi/commit/edc06076d8dc2550b25e35e6b1928ff8004b9b83))
+* **server:** keep the reviewer's artifact load across a server restart ([#371](https://github.com/kunchenguid/lavish-axi/issues/371)) ([87d6ae9](https://github.com/kunchenguid/lavish-axi/commit/87d6ae9bf975cf4531c64926cbb58993f5327328)), closes [#369](https://github.com/kunchenguid/lavish-axi/issues/369)
+
+## [0.1.77](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.76...lavish-axi-v0.1.77) (2026-09-22)
+
+
+### Bug Fixes
+
+* clarify HTML file output in the Lavish skill ([#344](https://github.com/kunchenguid/lavish-axi/issues/344)) ([a3b3987](https://github.com/kunchenguid/lavish-axi/commit/a3b3987062bb77441bbe6bd0cf40cc431f18888e))
+
+## [0.1.76](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.75...lavish-axi-v0.1.76) (2026-09-21)
+
+
+### Features
+
+* **chrome:** add revision legend for agent-declared artifact edits ([#361](https://github.com/kunchenguid/lavish-axi/issues/361)) ([b4e82c6](https://github.com/kunchenguid/lavish-axi/commit/b4e82c63563cc9b4feaf947db53ec44902d10fb8))
+
+## [0.1.75](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.74...lavish-axi-v0.1.75) (2026-09-20)
+
+
+### Features
+
+* add exclusive visible poll listeners ([#358](https://github.com/kunchenguid/lavish-axi/issues/358)) ([d5ac546](https://github.com/kunchenguid/lavish-axi/commit/d5ac5468e5db3099d08c574c120472c75f5374d2))
+
+## [0.1.74](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.73...lavish-axi-v0.1.74) (2026-09-20)
+
+
+### Features
+
+* **poll:** add opt-in Herdr readiness chime ([#355](https://github.com/kunchenguid/lavish-axi/issues/355)) ([20159e0](https://github.com/kunchenguid/lavish-axi/commit/20159e0726ba73c9e19db08a388dd1aa5673028c))
+
+
+### Bug Fixes
+
+* **server:** record startup and runtime failures ([#357](https://github.com/kunchenguid/lavish-axi/issues/357)) ([2430a3f](https://github.com/kunchenguid/lavish-axi/commit/2430a3fed654ff46354f987a8dbc4896552fdf0b))
+
+## [0.1.73](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.72...lavish-axi-v0.1.73) (2026-09-19)
+
+
+### Bug Fixes
+
+* **server:** make live-review failures recoverable ([#353](https://github.com/kunchenguid/lavish-axi/issues/353)) ([c5bdea4](https://github.com/kunchenguid/lavish-axi/commit/c5bdea49c684ffd074a07d19232783dc37f6605e))
+
+## [0.1.72](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.71...lavish-axi-v0.1.72) (2026-09-17)
+
+
+### Features
+
+* **playbooks:** add explanation playbook for existing systems ([#347](https://github.com/kunchenguid/lavish-axi/issues/347)) ([a3504db](https://github.com/kunchenguid/lavish-axi/commit/a3504db27f00aef1a8d6413a7a3db637833bf603))
+
+## [0.1.71](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.70...lavish-axi-v0.1.71) (2026-09-16)
+
+
+### Bug Fixes
+
+* **cli:** preserve structure in longer agent replies ([#342](https://github.com/kunchenguid/lavish-axi/issues/342)) ([5d72def](https://github.com/kunchenguid/lavish-axi/commit/5d72def61d1cb5be2e54e61941d083eb1fa78426))
+
+## [0.1.70](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.69...lavish-axi-v0.1.70) (2026-09-16)
+
+
+### Bug Fixes
+
+* bound stored review transcripts ([#340](https://github.com/kunchenguid/lavish-axi/issues/340)) ([93eb9c0](https://github.com/kunchenguid/lavish-axi/commit/93eb9c08fd451fd0d44f6185b8babd50a4d4d709))
+
+## [0.1.69](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.68...lavish-axi-v0.1.69) (2026-09-16)
+
+
+### Features
+
+* add structured conversation history ([#337](https://github.com/kunchenguid/lavish-axi/issues/337)) ([c95f3c4](https://github.com/kunchenguid/lavish-axi/commit/c95f3c474beebcb0f0df09a5e90ef5ab5633bb84))
+
+
+### Bug Fixes
+
+* settle queued feedback by durable prompt identity ([#339](https://github.com/kunchenguid/lavish-axi/issues/339)) ([7f1c477](https://github.com/kunchenguid/lavish-axi/commit/7f1c47744773a3db5f1af97bd256a347ee9680b8))
+
+## [0.1.68](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.67...lavish-axi-v0.1.68) (2026-09-15)
+
+
+### Bug Fixes
+
+* **chrome:** prevent feedback from stalling during snapshot capture ([#334](https://github.com/kunchenguid/lavish-axi/issues/334)) ([830efa8](https://github.com/kunchenguid/lavish-axi/commit/830efa80da49dda662232594630bf0c4e459fee8))
+
+## [0.1.67](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.66...lavish-axi-v0.1.67) (2026-09-07)
+
+
+### Bug Fixes
+
+* **server:** release polls after review browser disconnects ([#329](https://github.com/kunchenguid/lavish-axi/issues/329)) ([dcf49d3](https://github.com/kunchenguid/lavish-axi/commit/dcf49d3ff6e2e0789d1ebdf9c03ceca4a08d11fb))
+
+## [0.1.66](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.65...lavish-axi-v0.1.66) (2026-09-06)
+
+
+### Features
+
+* add tracked batch input guidance ([#327](https://github.com/kunchenguid/lavish-axi/issues/327)) ([38747bf](https://github.com/kunchenguid/lavish-axi/commit/38747bfc0f554b3088990a053ab36968e2c8619a))
+
+## [0.1.65](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.64...lavish-axi-v0.1.65) (2026-09-05)
+
+
+### Bug Fixes
+
+* keep multiple review boards responsive ([#324](https://github.com/kunchenguid/lavish-axi/issues/324)) ([27be6be](https://github.com/kunchenguid/lavish-axi/commit/27be6bee7368fe08072c1448a4541d20d6ec2a6b))
+
 ## [0.1.64](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.63...lavish-axi-v0.1.64) (2026-09-03)
 
 

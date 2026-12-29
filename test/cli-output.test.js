@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -7,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import WebSocket from "ws";
 
 import { AxiError } from "axi-sdk-js";
 
@@ -21,6 +23,7 @@ import {
   createDesignOutput,
   createExportOutput,
   createHomeOutput,
+  createLibrariesOutput,
   createOpenOutput,
   createPollOutput,
   createPlaybookOutput,
@@ -32,14 +35,15 @@ import {
   detectInvokingAgent,
   fetchJson,
   getCommandHelp,
+  herdrPollChimeEnabled,
   normalizeArgv,
+  notifyHerdrPollReady,
   resolveShareRequest,
   pollInterruptedText,
   pollWaitBannerText,
   pollWaitTickText,
   resolveCopilotHookDir,
   resolveHookHomeDir,
-  resolveServerEntry,
   serverReplacementReason,
   shareCommand,
   shutdownServerOnPort,
@@ -61,39 +65,20 @@ import { serve } from "../src/server.js";
 import { canonicalFile, sessionKey } from "../src/session-store.js";
 
 async function waitForPollListening(base, key, timeoutMs = 10_000) {
-  const controller = new AbortController();
-  const res = await fetch(`${base}/events/${key}`, { signal: controller.signal });
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const deadline = Date.now() + timeoutMs;
+  const socket = new WebSocket(`${base.replace(/^http/, "ws")}/events/${key}`, { origin: base });
   try {
-    while (true) {
-      const match = buffer.match(/^event: agent-presence\ndata: (.+)\n\n/m);
-      if (match) {
-        buffer = buffer.replace(match[0], "");
-        if (JSON.parse(match[1]).state === "listening") return;
-        continue;
-      }
-      const remaining = Math.max(1, deadline - Date.now());
-      let timer;
-      let value;
-      let done;
-      try {
-        ({ value, done } = await Promise.race([
-          reader.read(),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error("timed out waiting for listening presence")), remaining);
-          }),
-        ]));
-      } finally {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for listening presence")), timeoutMs);
+      socket.on("message", (raw) => {
+        const message = JSON.parse(String(raw));
+        if (message.type !== "agent-presence" || message.data.state !== "listening") return;
         clearTimeout(timer);
-      }
-      if (done) throw new Error("presence stream closed before listening");
-      buffer += decoder.decode(value, { stream: true });
-    }
+        resolve(undefined);
+      });
+      socket.once("error", reject);
+    });
   } finally {
-    controller.abort();
+    socket.close();
   }
 }
 
@@ -119,6 +104,21 @@ function assertObservablePollWakePath(text) {
   assert.match(text, /Do not tell the user the artifact is being monitored until that wake path is live/i);
   assert.doesNotMatch(text, /foreground command may run.*run the poll as a background task/i);
 }
+
+test("home help points readers with a forbidden host to the relocated Allowed hosts reference", () => {
+  const output = createHomeOutput({ bin: "lavish-axi", sessions: [] });
+  const hostHelp = output.help.find((item) => item.includes("LAVISH_AXI_ALLOWED_HOSTS"));
+
+  assert.ok(hostHelp, "home help names the allowlist variable");
+  assert.match(hostHelp, /403 `forbidden host`/);
+  assert.match(hostHelp, /reverse-proxy/);
+  assert.equal(
+    hostHelp.match(/https:\/\/[^\s)]+/)?.[0],
+    "https://github.com/kunchenguid/lavish-axi/blob/main/docs/reference.md#allowed-hosts",
+  );
+  assert.doesNotMatch(hostHelp, /whitespace-separated/);
+  assert.match(hostHelp, /`lavish-axi stop`/);
+});
 
 test("CLI version tracks package.json so release-please bumps reach the published binary", async () => {
   const packageJson = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
@@ -207,9 +207,10 @@ test("design output is the sole emitted concise explicit-background guidance", (
     JSON.stringify(createHomeOutput({ bin: "lavish-axi", sessions: [] })),
     getCommandHelp("design"),
     createSkillMarkdown(),
-    ...["table", "comparison", "plan", "code", "input", "slides"].map((id) =>
-      JSON.stringify(createPlaybookOutput([id])),
-    ),
+    ...createPlaybookOutput([])
+      .playbooks.map((playbook) => playbook.id)
+      .filter((id) => id !== "diagram")
+      .map((id) => JSON.stringify(createPlaybookOutput([id]))),
   ];
   for (const surface of otherAgentSurfaces) {
     assert.ok(!surface.includes(instruction));
@@ -349,7 +350,7 @@ test("top-level help renders static home output without dynamic sessions", async
     );
 
     assert.equal(result.status, 0, result.stderr || result.stdout);
-    assert.match(result.stdout, /playbooks\[7\]/);
+    assert.match(result.stdout, /playbooks\[8\]/);
     assert.match(result.stdout, /lavish-axi playbook <playbook_id>/);
     assert.match(result.stdout, /reference other filesystem assets/);
     assert.match(result.stdout, /same directory as the HTML file/);
@@ -371,7 +372,7 @@ test("design output prints copy-pasteable CDN URLs so agents can opt in to Daisy
   const output = createDesignOutput();
 
   assert.match(output.playbook_router.instruction, /MUST open each matching playbook before writing HTML/);
-  assert.equal(output.playbook_router.playbooks.length, 7);
+  assert.equal(output.playbook_router.playbooks.length, 8);
   assert.equal(
     output.playbook_router.playbooks.find((playbook) => playbook.id === "diagram")?.use_when,
     "Explain relationships, flows, state, architecture, and concepts with illustrations",
@@ -381,6 +382,8 @@ test("design output prints copy-pasteable CDN URLs so agents can opt in to Daisy
   assert.match(output.design.summary, /^Use this .*fallback only if/i);
   assert.match(output.design.summary, /no design direction/i);
   assert.match(output.design.summary, /check first/i);
+  assert.match(output.design.summary, /start it with `<!doctype html>`/);
+  assert.match(output.design.summary, /quirks mode/);
   assert.match(output.design.cdn_snippet, /cdn\.jsdelivr\.net\/npm\/daisyui@/);
   assert.match(output.design.cdn_snippet, /cdn\.jsdelivr\.net\/npm\/daisyui@.*\/themes\.css/);
   assert.match(output.design.cdn_snippet, /cdn\.jsdelivr\.net\/npm\/@tailwindcss\/browser@/);
@@ -440,10 +443,10 @@ test("design output recommends luxury as the default theme and warns against @ap
 test("playbook index output lists known playbooks with concise descriptions", () => {
   const output = createPlaybookOutput([]);
 
-  assert.equal(output.playbooks.length, 7);
+  assert.equal(output.playbooks.length, 8);
   assert.deepEqual(
     output.playbooks.map((playbook) => playbook.id),
-    ["diagram", "table", "comparison", "plan", "code", "input", "slides"],
+    ["diagram", "table", "comparison", "plan", "code", "input", "explanation", "slides"],
   );
   assert.equal(
     output.playbooks.find((playbook) => playbook.id === "plan")?.use_when,
@@ -457,6 +460,24 @@ test("playbook index output lists known playbooks with concise descriptions", ()
   assert.ok(output.help.some((item) => item.includes("lavish-axi playbook <playbook_id>")));
   assert.ok(output.help.some((item) => item.includes("combines several playbooks")));
   assert.ok(output.help.some((item) => item.includes("MUST open each matching playbook")));
+});
+
+test("explanation playbook routes understanding of existing things and separates itself from plan and comparison", () => {
+  const output = createPlaybookOutput(["explanation"]);
+
+  assert.match(output.playbook.use_when, /Explain an existing system, PR, incident, or decision/i);
+  assert.match(output.playbook.use_when, /not choosing a direction or inspecting a plan/);
+  assert.ok(
+    output.playbook.choose.some((item) => /plan playbook when the reader must inspect and approve/i.test(item)),
+  );
+  assert.ok(output.playbook.structure.some((item) => /one-sentence answer/i.test(item)));
+  assert.ok(output.playbook.structure.some((item) => /what was deliberately left out/i.test(item)));
+  assert.ok(output.playbook.pitfalls.some((item) => /restate the PR body, diff, or ticket file-by-file/i.test(item)));
+  assert.ok(
+    output.playbook.design_rules.some((item) => /diagram playbook's assume-nothing rule/i.test(item)),
+    "reader starting point is owned by the diagram playbook and only pointed at here",
+  );
+  assert.ok(output.playbook.pitfalls.some((item) => /inferred reasoning as verified fact/i.test(item)));
 });
 
 test("diagram playbook defaults to hand-authored SVG and names the anti-patterns", () => {
@@ -480,14 +501,17 @@ test("diagram playbook owns assume-nothing and one-concept-per-diagram guidance"
     "the diagram playbook must prefer one concept per diagram",
   );
 
+  const playbookIds = createPlaybookOutput([]).playbooks.map((playbook) => playbook.id);
   const otherSurfaces = [
     JSON.stringify(createHomeOutput({ bin: "lavish-axi", sessions: [] })),
     JSON.stringify(createDesignOutput()),
     createSkillMarkdown(),
+    ...playbookIds.filter((id) => id !== "diagram").map((id) => JSON.stringify(createPlaybookOutput([id]).playbook)),
   ];
   for (const surface of otherSurfaces) {
     assert.doesNotMatch(surface, /one concept per diagram/i);
     assert.doesNotMatch(surface, /knows nothing/i);
+    assert.doesNotMatch(surface, /presume/i);
   }
 
   const stateDir = await mkdtemp(`${os.tmpdir()}/lavish-axi-playbook-diagram-`);
@@ -771,6 +795,40 @@ test("playbook detail output returns focused Lavish-native guidance", () => {
   assert.ok(output.playbook.lavish_notes.some((item) => item.includes("Lavish")));
 });
 
+test("input playbook defines an opt-in tracked batch handoff", () => {
+  const output = createPlaybookOutput(["input"]);
+  const guidance = JSON.stringify(output.playbook);
+  const example = output.playbook.lavish_notes.find((item) => /tag: ['"]tracked-batch/.test(item));
+
+  assert.match(guidance, /multi-item/);
+  assert.match(guidance, /stable, visible ID/);
+  assert.match(guidance, /selected set/);
+  assert.match(guidance, /account for every submitted ID/);
+  assert.match(guidance, /addressed/);
+  assert.match(guidance, /deferred/);
+  assert.match(guidance, /rejected/);
+  assert.match(guidance, /receipt ID set/);
+  assert.ok(example, "the tracked-batch pattern includes a copyable example");
+  assert.match(example, /<form/);
+  assert.match(example, /type="checkbox"/);
+  assert.match(example, /onsubmit=/);
+  assert.equal(example.match(/window\.lavish\.queuePrompt/g)?.length, 1);
+  assert.match(example, /items: selected/);
+  assert.match(example, /id:/);
+  assert.match(example, /label:/);
+  assert.match(example, /disposition:/);
+});
+
+test("table playbook routes multi-row actions to the input tracked-batch pattern", () => {
+  const output = createPlaybookOutput(["table"]);
+
+  assert.ok(
+    output.playbook.lavish_notes.some(
+      (item) => item.includes("multiple rows") && item.includes("input") && item.includes("tracked batch"),
+    ),
+  );
+});
+
 test("code playbook detail output requires verified @pierre/diffs rendering", () => {
   const output = createPlaybookOutput(["code"]);
 
@@ -833,6 +891,9 @@ test("open output keeps the user URL in session data and next_step focused on po
   assert.doesNotMatch(output.next_step, /http:\/\/localhost:4387\/session\/abc123/);
   assert.match(output.next_step, /Do not respond to the user just yet\. Now you must run/);
   assert.match(output.next_step, /lavish-axi poll \/tmp\/artifact\.html/);
+  assert.match(output.next_step, /keep waiting for more feedback/);
+  assert.match(output.next_step, /lavish-axi reply \/tmp\/artifact\.html --agent-reply/);
+  assert.match(output.next_step, /without starting another long-poll/);
   assert.match(output.next_step, /Layout issues inbox/);
   assert.doesNotMatch(output.next_step, /layout_warnings/);
   assert.match(output.next_step, /never kill it/);
@@ -932,6 +993,34 @@ test("export output separates unresolved assets from notices", () => {
     { kind: "csp-meta", ref: "script-src 'self'" },
   ]);
   assert.equal(output.warnings.length, 3);
+});
+
+test("open reports an invalid LAVISH_AXI_PUBLIC_URL before starting the server", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "lavish-public-url-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body>review</body></html>");
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("../bin/lavish-axi.js", import.meta.url)), artifact, "--no-open"],
+      {
+        env: {
+          ...process.env,
+          LAVISH_AXI_STATE_DIR: dir,
+          LAVISH_AXI_TELEMETRY: "0",
+          LAVISH_AXI_PORT: "0",
+          LAVISH_AXI_PUBLIC_URL: "https://lavish.example.test/sub",
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /LAVISH_AXI_PUBLIC_URL must be an http\(s\) origin/);
+    assert.equal(existsSync(path.join(dir, "server.log")), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("export command writes a portable HTML file next to the artifact", async () => {
@@ -1761,7 +1850,7 @@ test("feedback next step keeps the next poll completion observable", () => {
   assertObservablePollWakePath(output.next_step);
   assert.doesNotMatch(output.next_step, /Codex/);
   assert.match(output.next_step, /feedback remains queued until delivery/);
-  assert.match(output.next_step, /Do not respond to the user just yet\. Now you must run/);
+  assert.match(output.next_step, /Do not respond to the user just yet\. If you are continuing to wait for feedback/);
   assert.doesNotMatch(output.next_step, /above 10 minutes/);
 });
 
@@ -1858,6 +1947,10 @@ test("detected layout warnings never appear in poll output", () => {
   assert.equal("layout_warnings" in output, false);
   assert.equal("artifact_failures" in output, false);
   assert.match(output.next_step, /Apply the requested changes/);
+  assert.match(output.next_step, /lavish-axi poll \/tmp\/report\.html --agent-reply/);
+  assert.match(output.next_step, /continuing to wait for feedback/);
+  assert.match(output.next_step, /lavish-axi reply \/tmp\/report\.html --agent-reply/);
+  assert.match(output.next_step, /without starting another long-poll/);
 });
 
 test("a queued layout-warnings batch reads as ordinary feedback with lifecycle guidance", () => {
@@ -2124,6 +2217,122 @@ test("poll wait messages tell watching agents the silence is normal", () => {
   assert.match(interrupted, /feedback remains queued until delivery/);
 });
 
+test("Herdr poll chime is disabled unless both Lavish and Herdr opt in", () => {
+  assert.equal(herdrPollChimeEnabled({}), false);
+  assert.equal(herdrPollChimeEnabled({ HERDR_ENV: "1" }), false);
+  assert.equal(herdrPollChimeEnabled({ LAVISH_AXI_HERDR_CHIME: "1" }), false);
+  assert.equal(herdrPollChimeEnabled({ HERDR_ENV: "1", LAVISH_AXI_HERDR_CHIME: "0" }), false);
+  assert.equal(herdrPollChimeEnabled({ HERDR_ENV: "1", LAVISH_AXI_HERDR_CHIME: "1" }), true);
+});
+
+test("Herdr poll chime requests attention without making notification failure fatal", async () => {
+  const calls = [];
+  /** @type {import("node:child_process").ChildProcess | undefined} */
+  let child;
+  const notified = notifyHerdrPollReady({
+    env: { HERDR_ENV: "1", LAVISH_AXI_HERDR_CHIME: "1" },
+    runner(command, args, options) {
+      calls.push({ command, args, options });
+      child = spawn(process.execPath, ["-e", "process.exit(0)"], options);
+      return child;
+    },
+  });
+
+  assert.equal(notified, true);
+  assert.ok(child);
+  child.ref();
+  await once(child, "close");
+  assert.deepEqual(calls, [
+    {
+      command: "herdr",
+      args: [
+        "notification",
+        "show",
+        "Lavish review ready",
+        "--body",
+        "The artifact is open and Lavish is polling for your feedback.",
+        "--sound",
+        "request",
+      ],
+      options: { stdio: "ignore" },
+    },
+  ]);
+
+  assert.equal(
+    notifyHerdrPollReady({
+      env: { HERDR_ENV: "1", LAVISH_AXI_HERDR_CHIME: "1" },
+      runner() {
+        throw new Error("Herdr unavailable");
+      },
+    }),
+    false,
+  );
+});
+
+test("Herdr failures and a stalled notification do not delay poll feedback", { timeout: 10_000 }, async (t) => {
+  const server = createServer((_req, res) => {
+    res.setHeader("Lavish-Poll-State", "listening");
+    res.end(JSON.stringify({ status: "feedback", prompts: [{ text: "Review this" }] }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  const env = { HERDR_ENV: "1", LAVISH_AXI_HERDR_CHIME: "1" };
+
+  for (const behavior of ["missing", "rejected", "stalled"]) {
+    await t.test(behavior, async () => {
+      const exitListeners = process.listenerCount("exit");
+      /** @type {import("node:child_process").ChildProcess | undefined} */
+      let child;
+      /** @type {Promise<{ code: number | null, signal: NodeJS.Signals | null }> | undefined} */
+      let closed;
+      const response = await fetchJson(`http://127.0.0.1:${address.port}`, {
+        onResponse() {
+          notifyHerdrPollReady({
+            env,
+            runner(_command, _args, options) {
+              child =
+                behavior === "missing"
+                  ? spawn(path.join(process.cwd(), "missing-herdr-executable"), [], options)
+                  : spawn(
+                      process.execPath,
+                      [
+                        "-e",
+                        behavior === "rejected"
+                          ? "process.exit(1)"
+                          : "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)",
+                      ],
+                      options,
+                    );
+              closed = new Promise((resolve) => child.once("close", (code, signal) => resolve({ code, signal })));
+              return child;
+            },
+          });
+        },
+      });
+      try {
+        assert.ok(child);
+        assert.ok(closed);
+        assert.deepEqual(response, { status: "feedback", prompts: [{ text: "Review this" }] });
+        if (behavior === "stalled") {
+          assert.equal(child.exitCode, null);
+          assert.equal(child.signalCode, null);
+          const result = await closed;
+          if (process.platform !== "win32") assert.equal(result.signal, "SIGKILL");
+          assert.ok(child.killed);
+        } else {
+          await closed;
+        }
+        assert.equal(process.listenerCount("exit"), exitListeners);
+      } finally {
+        child?.kill("SIGKILL");
+      }
+    });
+  }
+});
+
 test("poll wait reporter writes a banner immediately and heartbeats on an interval", async () => {
   const lines = [];
   const reporter = startPollWaitReporter({
@@ -2232,6 +2441,21 @@ test("spawned poll with piped stderr banners once and leaves re-run guidance whe
     await server.close();
     await rm(stateDir, { force: true, recursive: true });
   }
+});
+
+test("browser-disconnected poll output asks before reopening or ending the resumable session", () => {
+  const output = createPollOutput({
+    file: "/tmp/report.html",
+    response: { status: "browser_disconnected" },
+  });
+
+  assert.deepEqual(output.session, { file: "/tmp/report.html", status: "browser_disconnected" });
+  assert.match(output.next_step, /review window (?:was closed|disconnected)/i);
+  assert.match(output.next_step, /ask the user/i);
+  assert.match(output.next_step, /reopen/i);
+  assert.match(output.next_step, /end the session/i);
+  assert.match(output.next_step, /remains open|resumable/i);
+  assert.doesNotMatch(output.next_step, /Run `lavish-axi \/tmp\/report\.html`/);
 });
 
 test("waiting next step reassures agents that re-running poll loses nothing", () => {
@@ -2719,15 +2943,30 @@ test("server spawn options can persist detached server output to a log fd", () =
   assert.deepEqual(options.stdio, ["ignore", 17, 17]);
 });
 
-test("server entry resolves to a node-executable script that actually invokes run()", () => {
-  // Running from source, the entry must be `bin/lavish-axi.js` (the only file in the
-  // source tree that calls run() on import). In the published bundle only `dist/cli.mjs`
-  // ships - it embeds the bin wrapper so it self-invokes. Either way, spawning the entry
-  // with `node <entry> server` must boot the server, not silently load the module and exit.
-  const entry = resolveServerEntry();
-  assert.ok(existsSync(entry), `server entry must exist on disk, got: ${entry}`);
-  // From source: bin/lavish-axi.js is present and preferred.
-  assert.equal(entry, fileURLToPath(new URL("../bin/lavish-axi.js", import.meta.url)));
+test("server spawn options run the shared server from the state dir, not the caller's folder", () => {
+  const previousStateDir = process.env.LAVISH_AXI_STATE_DIR;
+  try {
+    const absolute = path.join(os.tmpdir(), "lavish-axi-cwd-test-state");
+    process.env.LAVISH_AXI_STATE_DIR = absolute;
+    const options = createServerSpawnOptions();
+    assert.equal(options.cwd, absolute);
+    assert.equal(options.env?.LAVISH_AXI_STATE_DIR, absolute);
+
+    process.env.LAVISH_AXI_STATE_DIR = "relative-state";
+    const relative = createServerSpawnOptions();
+    assert.equal(relative.cwd, path.resolve("relative-state"));
+    assert.equal(relative.env?.LAVISH_AXI_STATE_DIR, path.resolve("relative-state"));
+  } finally {
+    if (previousStateDir === undefined) delete process.env.LAVISH_AXI_STATE_DIR;
+    else process.env.LAVISH_AXI_STATE_DIR = previousStateDir;
+  }
+});
+
+test("detached server entry dispatches the CLI", () => {
+  const entry = fileURLToPath(new URL("../bin/lavish-axi-server.js", import.meta.url));
+  const result = spawnSync(process.execPath, [entry, "--version"], { encoding: "utf8" });
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /\d+\.\d+\.\d+/);
 });
 
 test("local built CLI opens force a server restart while source and installed runs do not", () => {
@@ -2759,6 +2998,34 @@ test("shouldRestartServer restarts when the running server reports a different v
   assert.equal(shouldRestartServer("0.1.4", { ok: true, version: "0.1.3" }), true);
 });
 
+test("shouldRestartServer adopts a server that is newer than the CLI", () => {
+  assert.equal(shouldRestartServer("0.1.4", { ok: true, app: "lavish-axi", version: "0.1.5" }), false);
+  assert.equal(shouldRestartServer("0.1.85", { ok: true, app: "lavish-axi", version: "0.1.86" }), false);
+  assert.equal(shouldRestartServer("0.1.4", { ok: true, app: "lavish-axi", version: "1.0.0" }), false);
+});
+
+test("shouldRestartServer replaces a server whose version is not plain x.y.z", () => {
+  assert.equal(shouldRestartServer("0.1.87", { ok: true, app: "lavish-axi", version: "0.1.87-beta.1" }), true);
+  assert.equal(shouldRestartServer("0.1.87", { ok: true, app: "lavish-axi", version: "v0.1.88" }), true);
+  assert.equal(shouldRestartServer("0.1.87-beta.1", { ok: true, app: "lavish-axi", version: "0.1.88" }), true);
+});
+
+test("shouldRestartServer compares versions numerically, not as strings", () => {
+  assert.equal(shouldRestartServer("0.1.10", { ok: true, app: "lavish-axi", version: "0.1.9" }), true);
+  assert.equal(shouldRestartServer("0.1.9", { ok: true, app: "lavish-axi", version: "0.1.10" }), false);
+  assert.equal(shouldRestartServer("1.0.0", { ok: true, app: "lavish-axi", version: "0.9.99" }), true);
+});
+
+test("shouldRestartServer still replaces a newer server when forced or network-stale", () => {
+  const newer = { ok: true, app: "lavish-axi", version: "0.1.5" };
+  assert.equal(shouldRestartServer("0.1.4", newer, true), true);
+  assert.equal(shouldRestartServer("0.1.4", { ...newer, network_stale: true }), true);
+});
+
+test("shouldRestartServer falls back to replacing a server whose version does not parse", () => {
+  assert.equal(shouldRestartServer("0.1.4", { ok: true, app: "lavish-axi", version: "nightly" }), true);
+});
+
 test("shouldRestartServer restarts when the running server predates the version handshake", () => {
   // Pre-handshake servers (any release older than this change) return `{ ok: true }` with
   // no version field. Treat that as "older than me" and restart so users actually get the
@@ -2786,6 +3053,14 @@ test("serverReplacementReason names a local-build force apart from a real versio
   assert.equal(serverReplacementReason("0.1.4", { ok: true, app: "lavish-axi", version: "0.1.3" }, true), "upgrade");
 });
 
+test("serverReplacementReason names nothing for a server newer than the CLI", () => {
+  assert.equal(serverReplacementReason("0.1.4", { ok: true, app: "lavish-axi", version: "0.1.5" }), "");
+  assert.equal(
+    serverReplacementReason("0.1.4", { ok: true, app: "lavish-axi", version: "0.1.5" }, true),
+    "local-build",
+  );
+});
+
 test("serverReplacementReason names nothing when no replacement is warranted", () => {
   assert.equal(serverReplacementReason("0.1.4", { ok: true, app: "lavish-axi", version: "0.1.4" }), "");
   assert.equal(serverReplacementReason("0.1.4", null), "");
@@ -2804,6 +3079,11 @@ test("shouldKillProcessOnPort only kills Lavish servers with a mismatched versio
   assert.equal(shouldKillProcessOnPort("0.1.4", { ok: true, app: "lavish-axi", version: "0.1.4" }), false);
 });
 
+test("shouldKillProcessOnPort leaves a Lavish server that is newer than the CLI", () => {
+  assert.equal(shouldKillProcessOnPort("0.1.4", { ok: true, app: "lavish-axi", version: "0.1.5" }), false);
+  assert.equal(shouldKillProcessOnPort("0.1.10", { ok: true, app: "lavish-axi", version: "0.1.9" }), true);
+});
+
 test("shutdownServerOnPort kills pre-handshake Lavish servers when shutdown does not free the port", async () => {
   let shutdowns = 0;
   let kills = 0;
@@ -2817,8 +3097,9 @@ test("shutdownServerOnPort kills pre-handshake Lavish servers when shutdown does
       shutdowns += 1;
     },
     waitForPortFree: async () => portFreeResults.shift() ?? false,
-    killProcessOnPort: () => {
+    killServerProcess: () => {
       kills += 1;
+      return true;
     },
     processMatchesLavish: () => true,
   });
@@ -2840,8 +3121,9 @@ test("shutdownServerOnPort ignores unidentified health responders", async () => 
       shutdowns += 1;
     },
     waitForPortFree: async () => false,
-    killProcessOnPort: () => {
+    killServerProcess: () => {
       kills += 1;
+      return true;
     },
     processMatchesLavish: () => false,
   });
@@ -2959,12 +3241,16 @@ test("fetchJson reports interrupted response body failures without retrying", as
 test("stop command shuts down the running server on the configured port", async () => {
   const dir = await mkdtemp(`${os.tmpdir()}/lavish-axi-stop-test-`);
   const server = await serve({ port: 0, stateFile: `${dir}/state.json`, version: "9.9.9-test" });
+  const previousStateDir = process.env.LAVISH_AXI_STATE_DIR;
+  process.env.LAVISH_AXI_STATE_DIR = dir;
   try {
     const output = await stopCommand(["--port", String(server.port)]);
     assert.deepEqual(output, { server: { status: "stopped", port: server.port } });
     await server.done;
     await assert.rejects(() => fetch(`http://127.0.0.1:${server.port}/health`), /fetch failed|ECONNREFUSED/);
   } finally {
+    if (previousStateDir === undefined) delete process.env.LAVISH_AXI_STATE_DIR;
+    else process.env.LAVISH_AXI_STATE_DIR = previousStateDir;
     await server.close();
     await rm(dir, { force: true, recursive: true });
   }
@@ -3115,7 +3401,9 @@ test("opening an artifact names that session as the one to reload across a versi
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     recorder.close();
-    await rm(dir, { recursive: true, force: true });
+    // The spawned server runs with the state dir as its cwd, and Windows refuses to remove a
+    // directory that a still-exiting process is in.
+    await rm(dir, { recursive: true, force: true, maxRetries: 10 });
   }
 });
 
@@ -3367,4 +3655,96 @@ test("createShareUnpublishOutput separates the immediate content swap from the l
   assert.match(output.next_step, /cach/i, "the lagging lock must still be disclosed");
   assert.match(output.next_step, /readable without the password/i);
   assert.doesNotMatch(output.next_step, /no visitor can read the old content/i);
+});
+
+function fixtureLibraries() {
+  const item = (library, name) => ({ ref: `${library}/${name}`, name, elements: [] });
+  return [
+    { id: "aws", items: [item("aws", "AWS Lambda"), item("aws", "Lambda Function"), item("aws", "Amazon S3")] },
+    { id: "system-design", items: [item("system-design", "Queue")] },
+  ];
+}
+
+test("libraries output tells the user where to put files when none are installed", () => {
+  const output = createLibrariesOutput({
+    dir: "/home/me/.lavish-axi/excalidraw-libraries",
+    libraries: [],
+    skipped: [],
+  });
+  assert.equal(output.dir, "/home/me/.lavish-axi/excalidraw-libraries");
+  assert.deepEqual(output.libraries, []);
+  assert.match(output.help.join("\n"), /\.excalidrawlib/);
+  assert.equal(output.items, undefined);
+});
+
+test("libraries output lists counts, skips, and points at item search", () => {
+  const output = createLibrariesOutput({
+    dir: "/x",
+    libraries: fixtureLibraries(),
+    skipped: [{ file: "/x/broken.excalidrawlib", reason: "not valid JSON" }],
+  });
+  assert.deepEqual(output.libraries, [
+    { id: "aws", items: 3 },
+    { id: "system-design", items: 1 },
+  ]);
+  assert.deepEqual(output.skipped, [{ file: "broken.excalidrawlib", reason: "not valid JSON" }]);
+  assert.equal(output.items, undefined);
+  const help = output.help.join("\n");
+  assert.match(help, /lavish-axi libraries --search <text>/);
+  assert.match(help, /lavish-axi design/);
+});
+
+test("libraries output filters item refs by search terms and library", () => {
+  const searched = createLibrariesOutput({ dir: "/x", libraries: fixtureLibraries(), skipped: [], search: "lambda" });
+  assert.deepEqual(searched.items, [{ ref: "aws/AWS Lambda" }, { ref: "aws/Lambda Function" }]);
+  const both = createLibrariesOutput({ dir: "/x", libraries: fixtureLibraries(), skipped: [], search: "aws lambda" });
+  assert.deepEqual(both.items, [{ ref: "aws/AWS Lambda" }, { ref: "aws/Lambda Function" }]);
+  const library = createLibrariesOutput({
+    dir: "/x",
+    libraries: fixtureLibraries(),
+    skipped: [],
+    library: "system-design",
+  });
+  assert.deepEqual(library.items, [{ ref: "system-design/Queue" }]);
+  const none = createLibrariesOutput({ dir: "/x", libraries: fixtureLibraries(), skipped: [], search: "kafka" });
+  assert.deepEqual(none.items, []);
+});
+
+test("libraries output bounds long item listings", () => {
+  const many = Array.from({ length: 120 }, (_, index) => ({
+    ref: `big/Icon ${index}`,
+    name: `Icon ${index}`,
+    elements: [],
+  }));
+  const output = createLibrariesOutput({
+    dir: "/x",
+    libraries: [{ id: "big", items: many }],
+    skipped: [],
+    library: "big",
+  });
+  assert.equal(output.items.length, 50);
+  assert.equal(output.more_items, 70);
+  assert.match(output.help.join("\n"), /--search/);
+});
+
+test("libraries help documents the command and the directory", () => {
+  const help = getCommandHelp("libraries");
+  assert.match(help, /lavish-axi libraries \[--search <text>\] \[--library <id>\]/);
+  assert.match(help, /excalidraw-libraries/);
+  assert.equal(normalizeArgv(["libraries"])[0], "libraries");
+});
+
+test("design output owns the library icon directive and the diagram playbook points at it", () => {
+  const icons = createDesignOutput().whiteboard_tooling.library_icons;
+  assert.match(icons.use_when, /lavish-axi libraries/);
+  assert.equal(icons.syntax, "%% lavish-icon <node-id> <library-id>/<item name>");
+  assert.match(icons.example, /^flowchart /);
+  assert.match(icons.example, /%% lavish-icon api /);
+  assert.match(icons.notes, /plain node/);
+  assert.match(icons.notes, /Added library item/);
+
+  const diagram = JSON.stringify(createPlaybookOutput(["diagram"]));
+  assert.match(diagram, /whiteboard_tooling\.library_icons/);
+  assert.doesNotMatch(diagram, /%% lavish-icon/, "the syntax has one owner surface");
+  assert.doesNotMatch(JSON.stringify(createHomeOutput({ bin: "lavish-axi", sessions: [] })), /lavish-icon|libraries/);
 });

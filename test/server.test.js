@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { on, once } from "node:events";
 import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as netConnect } from "node:net";
@@ -7,6 +8,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import WebSocket from "ws";
 
 process.env.LAVISH_AXI_HOST = "127.0.0.1";
 process.env.LAVISH_AXI_LINK_HOST = "127.0.0.1";
@@ -28,11 +30,13 @@ import {
   readAttachmentUploadBody,
   resolveArtifactAsset,
   resolveDesignAssetPath,
+  resolveBrowserDisconnectGraceMs,
   resolveIdleTimeoutMs,
   resolveWatchTarget,
   serve,
 } from "../src/server.js";
 import { canonicalFile, sessionKey, SessionStore } from "../src/session-store.js";
+import { TAILSCALE_COMMAND_FAILED } from "../src/tailscale.js";
 
 async function chromeClientSource() {
   return readFile(new URL("../src/chrome-client.js", import.meta.url), "utf8");
@@ -90,71 +94,40 @@ function chromeSessionData(html) {
 }
 
 async function startPresenceStream(base, key) {
-  const controller = new AbortController();
-  const res = await fetch(`${base}/events/${key}`, { signal: controller.signal });
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+  const stream = await startEventStream(base, key, "agent-presence");
 
   return {
     async next() {
-      const deadline = Date.now() + 500;
-      while (true) {
-        const match = buffer.match(/^event: agent-presence\ndata: (.+)\n\n/m);
-        if (match) {
-          buffer = buffer.replace(match[0], "");
-          return JSON.parse(match[1]).state;
-        }
-        const remaining = Math.max(1, deadline - Date.now());
-        const { value, done } = await Promise.race([
-          reader.read(),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error("timed out waiting for agent presence event")), remaining),
-          ),
-        ]);
-        if (done) throw new Error("presence stream closed before an agent presence event");
-        buffer += decoder.decode(value, { stream: true });
-      }
+      return (await stream.next()).state;
     },
-    async close() {
-      controller.abort();
-      await reader.cancel().catch(() => {});
-    },
+    close: stream.close,
   };
 }
 
-// A generic version of startPresenceStream for events other than agent-presence, such as `ended`.
 async function startEventStream(base, key, eventName) {
-  const controller = new AbortController();
-  const res = await fetch(`${base}/events/${key}`, { signal: controller.signal });
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const pattern = new RegExp(`^event: ${eventName}\\ndata: (.+)\\n\\n`, "m");
+  const socket = new WebSocket(`${base.replace(/^http/, "ws")}/events/${key}`, { origin: base });
+  const messages = on(socket, "message");
+  await once(socket, "open");
 
   return {
     async next() {
       const deadline = Date.now() + 2000;
       while (true) {
-        const match = buffer.match(pattern);
-        if (match) {
-          buffer = buffer.replace(match[0], "");
-          return JSON.parse(match[1]);
-        }
         const remaining = Math.max(1, deadline - Date.now());
-        const { value, done } = await Promise.race([
-          reader.read(),
+        const result = await Promise.race([
+          messages.next(),
           new Promise((_, reject) =>
             setTimeout(() => reject(new Error(`timed out waiting for a ${eventName} event`)), remaining),
           ),
         ]);
-        if (done) throw new Error(`${eventName} stream closed before the event arrived`);
-        buffer += decoder.decode(value, { stream: true });
+        if (result.done) throw new Error(`${eventName} stream closed before the event arrived`);
+        const message = JSON.parse(String(result.value[0]));
+        if (message.type === eventName) return message.data;
       }
     },
     async close() {
-      controller.abort();
-      await reader.cancel().catch(() => {});
+      await messages.return();
+      socket.close();
     },
   };
 }
@@ -666,7 +639,8 @@ test("artifact SDK injects every shared mermaid node helper as a same-scope cons
 test("shared SDK helper modules export only functions so serializeModuleHelpers can ship them", async () => {
   const mermaid = await import("../src/mermaid-node.js");
   const table = await import("../src/table-cell.js");
-  for (const [name, value] of [...Object.entries(mermaid), ...Object.entries(table)]) {
+  const revisions = await import("../src/artifact-revisions.js");
+  for (const [name, value] of [...Object.entries(mermaid), ...Object.entries(table), ...Object.entries(revisions)]) {
     assert.equal(typeof value, "function", `${name} must be a function`);
   }
 });
@@ -1031,16 +1005,6 @@ test("the share dialog hands back the site id alongside the update key it tells 
   );
 });
 
-test("copy DOM snapshot requests a fresh snapshot and copies it to the clipboard", async () => {
-  const js = await chromeClientSource();
-
-  assert.match(js, /const snapshotRequests = \[\]/);
-  assert.match(js, /requestSnapshot\("copy"\)/);
-  assert.match(js, /const snapshotAction = snapshotRequests\.shift\(\) \|\| "submit"/);
-  assert.match(js, /if \(snapshotAction === "copy"\)/);
-  assert.match(js, /copyText\(msg\.snapshot \|\| ""\)/);
-});
-
 test("clipboard copy falls back when navigator clipboard rejects", async () => {
   const js = await chromeClientSource();
 
@@ -1066,14 +1030,6 @@ test("chrome chat bubbles follow the preview mock shades", async () => {
   assert.match(css, /\.bubble\.agent\{[^}]*background:transparent/);
   assert.match(css, /\.bubble\.agent\{[^}]*border-color:var\(--border-subtle\)/);
   assert.match(css, /border-top-color:var\(--accent\)/);
-});
-
-test("chrome queued-prompt pills use the preview mock steel treatment", async () => {
-  const css = await chromeCssSource();
-
-  assert.match(css, /\.pill\{[^}]*border:1px solid var\(--border-strong\)/);
-  assert.match(css, /\.pill\{[^}]*background:var\(--bg-elevated\)/);
-  assert.doesNotMatch(css, /\.pill\{[^}]*var\(--amber/);
 });
 
 test("chrome includes a chat-like prompt composer and agent reply listener", async () => {
@@ -1105,13 +1061,6 @@ test("chrome client renders persisted chat history", async () => {
   assert.match(js, /initialChat\.forEach/);
 });
 
-test("chrome can sync persisted chat after the event stream reconnects", async () => {
-  const js = await chromeClientSource();
-
-  assert.match(js, /chat-sync/);
-  assert.match(js, /function syncChat/);
-});
-
 test("chrome shows agent working state when a previous poll has released", async () => {
   const js = await chromeClientSource();
 
@@ -1120,16 +1069,15 @@ test("chrome shows agent working state when a previous poll has released", async
   assert.match(js, /spinner/);
 });
 
-test("sending with an empty composer nudges instead of blocking", async () => {
+test("takeover banner explains draft ownership before offering takeover", () => {
   const html = createChromeHtml({ key: "abc", file: "/tmp/artifact.html" });
-  const js = await chromeClientSource();
-  const css = await chromeCssSource();
-
-  assert.match(html, /class="send-hint" id="sendHint" hidden>Write a message or annotate an element first\.<\/div>/);
-  assert.match(js, /function showSendHint\(message = DEFAULT_SEND_HINT/);
-  assert.match(js, /sendHint\.hidden = false/);
-  assert.match(js, /chatInput\.focus\(\)/);
-  assert.match(css, /\.send-hint\{/);
+  const banner = html.match(/id="handoffBanner"[^>]*>([\s\S]*?)<\/div>/)?.[1] || "";
+  assert.match(
+    banner,
+    /<span>This review is open in another Lavish tab\. Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along\.<\/span>/,
+  );
+  assert.doesNotMatch(banner, /switch back there/i);
+  assert.match(banner, /id="handoffTakeover"[^>]*>Take over here/);
 });
 
 test("composer offers two always-visible top-level send actions", async () => {
@@ -1140,24 +1088,13 @@ test("composer offers two always-visible top-level send actions", async () => {
   assert.match(html, /class="button button-danger" id="sendAndEnd"[^<]*>.*Send &amp; End</);
   assert.match(
     html,
-    /<div class="send-hint" id="sendHint" hidden>Write a message or annotate an element first\.<\/div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">.*<button class="button" id="send">Send to Agent<\/button><\/div>/,
+    /<div class="send-hint" id="sendHint" hidden>Nothing queued in this tab\. Unsent answers stay in the tab or window where you entered them; taking over in another window does not bring them along\.<\/div><div class="actions" id="sendActions"><button class="button button-danger" id="sendAndEnd" type="button">.*<button class="button" id="send">Send to Agent<\/button><\/div>/,
   );
   assert.doesNotMatch(html, /id="sendCaret"/);
   assert.doesNotMatch(html, /id="sendMenu"/);
   assert.doesNotMatch(html, /id="sendFromMenu"/);
   assert.match(css, /\.button-danger\{[^}]*color:var\(--danger\)/);
   assert.match(css, /\.actions\{[^}]*min-width:0/);
-});
-
-test("send and end submits queued prompts before ending the session", async () => {
-  const js = await chromeClientSource();
-
-  assert.match(js, /let endAfterSubmit = false/);
-  assert.match(js, /sendQueued\(true\)/);
-  assert.match(js, /if \(shouldEndSession\) body\.endSession = true/);
-  assert.match(js, /if \(shouldEndSession\) \{\n {4}endAfterSubmit = false;\n {4}markSessionEnded\(\)/);
-  assert.match(js, /if \(!succeeded\) \{\n {6}endAfterSubmit = false/);
-  assert.doesNotMatch(js, /await endSession\(\)/);
 });
 
 test("chrome only marks session ended after the end request succeeds", async () => {
@@ -1179,60 +1116,17 @@ test("chrome shows a waiting banner when no agent has attached", async () => {
   assert.match(css, /\.presence-banner\{/);
 });
 
-test("chrome puts queued annotations above the chat composer as preview pills", async () => {
+test("chrome keeps queued notes at the tail of the one conversation, above the sticky composer", async () => {
   const html = createChromeHtml({ key: "abc", file: "/tmp/artifact.html" });
-  const js = await chromeClientSource();
-  const css = await chromeCssSource();
 
-  assert.match(html, /id="annotationPills"/);
+  // The queued log is the last child of the same scroll region as the transcript, so a queued
+  // note is the end of the conversation rather than a second region with its own grammar.
   assert.match(
     html,
-    /<div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"><\/div><div class="annotation-pills" id="annotationPills"><\/div><\/div><div class="composer" id="chatComposer">/,
+    /<div class="panel-scroll" id="panelScroll"><div class="chat" id="chatLog"><\/div><div class="chat chat-queued" id="queuedLog"><\/div><\/div><div class="composer" id="chatComposer">/,
   );
-  assert.match(js, /class="pill/);
-  assert.match(js, /pill-preview/);
-  assert.match(js, /removeQueuedPrompt/);
-  assert.match(js, /pill-tooltip/);
-  assert.match(css, /text-overflow:ellipsis/);
-  assert.doesNotMatch(js, /togglePill/);
-  assert.doesNotMatch(js, /pill-detail/);
+  assert.doesNotMatch(html, /annotation-pills/);
   assert.doesNotMatch(html, /<h2>Queued Annotations<\/h2>/);
-});
-
-test("chrome scrolls queued prompts above a sticky composer footer", async () => {
-  const css = await chromeCssSource();
-
-  assert.match(css, /\.panel-scroll\{[^}]*flex:1 1 auto/);
-  assert.match(css, /\.panel-scroll\{[^}]*min-height:0/);
-  assert.match(css, /\.panel-scroll\{[^}]*overflow-y:auto/);
-  assert.match(css, /\.chat\{[^}]*overflow:visible/);
-  assert.match(css, /\.annotation-pills\{[^}]*flex:0 0 auto/);
-  assert.match(css, /\.composer\{[^}]*position:sticky/);
-  assert.match(css, /\.composer\{[^}]*bottom:0/);
-  assert.match(css, /\.composer\{[^}]*flex-shrink:0/);
-});
-
-test("chrome omits clear queue button because pills can be removed individually", async () => {
-  const js = await chromeClientSource();
-
-  assert.match(js, /removeQueuedPrompt/);
-  assert.doesNotMatch(js, /Clear Queue/);
-  assert.doesNotMatch(js, /id="clear"/);
-});
-
-test("annotation pill tooltip separates target and prompt details", async () => {
-  const js = await chromeClientSource();
-  const css = await chromeCssSource();
-
-  assert.match(js, /tooltip-label/);
-  assert.match(js, /Target/);
-  assert.match(js, /Prompt/);
-  assert.match(js, /pill-tooltip-target/);
-  assert.match(js, /pill-tooltip-prompt/);
-  assert.match(css, /\.pill-wrap\{[^}]*width:min\(320px,100%\)/);
-  assert.match(css, /\.pill-tooltip\{[^}]*position:static/);
-  assert.match(css, /\.pill-tooltip\{[^}]*width:100%/);
-  assert.doesNotMatch(css, /\.pill-tooltip\{[^}]*position:absolute/);
 });
 
 test("chrome client script is valid JavaScript", async () => {
@@ -1367,25 +1261,6 @@ test("chrome keeps queued prompts persisted until submit succeeds", async () => 
   assert.match(js, /for \(const prompt of prompts\) \{/);
   assert.match(js, /const index = queued\.indexOf\(prompt\)/);
   assert.match(js, /if \(index !== -1\) queued\.splice\(index, 1\)/);
-});
-
-test("chrome ignores concurrent queued prompt submits", async () => {
-  const js = await chromeClientSource();
-
-  assert.match(js, /let submitQueuedPromise = null/);
-  assert.match(js, /if \(submitQueuedPromise\) \{/);
-  assert.match(js, /return submitQueuedPromise/);
-  assert.match(js, /submitQueuedPromise = null/);
-});
-
-test("chrome submits prompts queued during an in-flight submit", async () => {
-  const js = await chromeClientSource();
-
-  assert.match(js, /let submitQueuedAgain = false/);
-  assert.match(js, /submitQueuedAgain = true/);
-  assert.match(js, /const shouldSubmitAgain = submitQueuedAgain/);
-  assert.match(js, /else if \(!ended && shouldSubmitAgain\) \{\n {6}if \(queued\.length\) \{\n {8}submitQueued\(\)/);
-  assert.match(js, /else if \(endAfterSubmit\) \{\n {8}endAfterSubmit = false;\n {8}endSession\(\)/);
 });
 
 test("/health reports the server version so clients can detect upgrades", async () => {
@@ -1564,6 +1439,216 @@ test("network reconciliation coalesces concurrent checks and briefly caches the 
     await server.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("an inconclusive Tailscale check preserves the live identity until a real change", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-probe-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const running = { ipv4: "127.0.0.1", magicDnsName: "review.tailnet.ts.net" };
+  let detected = running;
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    idleTimeoutMs: null,
+  });
+  t.after(() => server.close());
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const reconcile = async () => {
+    t.mock.timers.tick(1001);
+    return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((response) => response.json());
+  };
+  detected = undefined;
+  assert.equal((await reconcile()).network_stale, undefined);
+  assert.equal((await reconcile()).network_stale, undefined);
+  detected = running;
+  assert.equal((await reconcile()).network_stale, undefined);
+  detected = { ...running, magicDnsName: "renamed.tailnet.ts.net" };
+  assert.equal((await reconcile()).network_stale, true);
+  detected = { ...running, ipv4: "100.64.12.34" };
+  assert.equal((await reconcile()).network_stale, true);
+  detected = null;
+  assert.equal((await reconcile()).network_stale, true);
+});
+
+test("an unknown startup probe adopts the first known Tailscale binding without replacing the server", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-startup-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ipv4 = availableConcreteIpv4() || "127.0.0.1";
+  const magicDnsName = "recovered.tailnet.ts.net";
+  let detected;
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    idleTimeoutMs: null,
+  });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.port}`;
+  const before = await fetch(base + "/health").then((response) => response.json());
+  assert.deepEqual(before.hosts, ["127.0.0.1"]);
+  detected = { ipv4, magicDnsName };
+  const health = await fetch(base + "/health?reconcile_network=1").then((response) => response.json());
+  assert.equal(health.network_stale, undefined);
+  assert.equal(health.process_id, before.process_id);
+  assert.ok(health.hosts.includes(ipv4));
+  assert.ok(health.requested_hosts.includes(ipv4));
+  assert.equal((await rawRequest(server.port, "/health", { host: magicDnsName })).status, 200);
+  const file = path.join(dir, "review.html");
+  await writeFile(file, "<h1>Review</h1>");
+  const opened = await rawRequest(server.port, "/api/sessions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ file }),
+  });
+  assert.equal(new URL(JSON.parse(opened.body).url).hostname, magicDnsName);
+
+  // Recovery establishes the baseline. A later confirmed stop must still replace it.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 1001 });
+  detected = null;
+  const stopped = await fetch(base + "/health?reconcile_network=1").then((response) => response.json());
+  assert.equal(stopped.network_stale, true);
+});
+
+test("a late Tailscale bind failure stays pending and does not advertise an unreachable link", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-late-bind-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const network = { ipv4: "192.0.2.1", magicDnsName: "unreachable.tailnet.ts.net" };
+  let detected;
+  /** @type {string[]} */
+  const logged = [];
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    idleTimeoutMs: null,
+    bindRecoveryDelaysMs: [],
+    debug: false,
+    log: (line) => logged.push(line),
+  });
+  t.after(() => server.close());
+  detected = network;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const reconcile = async () => {
+    t.mock.timers.tick(1001);
+    return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((r) => r.json());
+  };
+  const health = await reconcile();
+  assert.equal(health.network_stale, undefined);
+  assert.ok(health.requested_hosts.includes(network.ipv4));
+  assert.deepEqual(health.hosts, ["127.0.0.1"]);
+  assert.match(health.network_warning, /Tailscale binding failed.*no phone access/);
+  assert.equal((await rawRequest(server.port, "/health", { host: network.magicDnsName })).status, 403);
+
+  // server.log must explain the missing phone access once, at the first failure, in the startup
+  // warning format, and stay quiet while the bind is retried.
+  const bindWarnings = () => logged.filter((line) => line.includes(network.ipv4));
+  assert.equal(bindWarnings().length, 1);
+  assert.equal(bindWarnings()[0], `[lavish] WARNING: ${health.network_warning}`);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const retried = await reconcile();
+    assert.deepEqual(retried.hosts, ["127.0.0.1"]);
+    assert.match(retried.network_warning, /Tailscale binding failed.*no phone access/);
+  }
+  assert.equal(bindWarnings().length, 1);
+});
+
+test("a failed Tailscale command restarts only when the bound address left this machine", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-failed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const running = { ipv4: "127.0.0.1", magicDnsName: "review.tailnet.ts.net" };
+  const withoutAddress = ["192.0.2.7", "::1"];
+  /** @type {any} */
+  let detected = running;
+  let localAddresses = () => ["127.0.0.1", ...withoutAddress];
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    localAddresses: () => localAddresses(),
+    idleTimeoutMs: null,
+  });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.port}`;
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const { key } = await fetch(`${base}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ file: artifact }),
+  }).then((response) => response.json());
+  const load = await beginArtifactLoad(base, key);
+  const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=5000`).then((res) => res.json());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const reconcile = async () => {
+    t.mock.timers.tick(1001);
+    return fetch(`${base}/health?reconcile_network=1`).then((response) => response.json());
+  };
+  const { process_id: processId } = await reconcile();
+
+  detected = TAILSCALE_COMMAND_FAILED;
+  assert.equal((await reconcile()).network_stale, undefined);
+  localAddresses = () => [];
+  assert.equal((await reconcile()).network_stale, undefined);
+  localAddresses = () => {
+    throw new Error("interface listing unavailable");
+  };
+  assert.equal((await reconcile()).network_stale, undefined);
+
+  // A timeout stays inconclusive even though the address lookup would report it gone.
+  localAddresses = () => withoutAddress;
+  detected = undefined;
+  const timedOut = await reconcile();
+  assert.equal(timedOut.network_stale, undefined);
+  assert.equal(timedOut.process_id, processId);
+  await fetch(`${base}/api/${key}/artifact-failures`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      ...artifactMutation(load),
+      failures: [{ kind: "artifact-asset-unavailable", detail: "<img> could not load /artifact/x/logo.png" }],
+    }),
+  });
+  assert.equal((await poll).status, "feedback");
+
+  detected = TAILSCALE_COMMAND_FAILED;
+  assert.equal((await reconcile()).network_stale, true);
+});
+
+test("a failed Tailscale command never restarts a server without a bound automatic address", async (t) => {
+  const withoutAddress = ["192.0.2.7", "::1"];
+  const reconcileAfterFailure = async (options, startup) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-unbound-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    /** @type {any} */
+    let detected = startup;
+    const server = await serve({
+      port: 0,
+      stateFile: path.join(dir, "state.json"),
+      env: { LAVISH_AXI_STATE_DIR: dir },
+      detectTailscale: async () => detected,
+      localAddresses: () => withoutAddress,
+      idleTimeoutMs: null,
+      bindRecoveryDelaysMs: [],
+      ...options,
+    });
+    t.after(() => server.close());
+    detected = TAILSCALE_COMMAND_FAILED;
+    return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((response) => response.json());
+  };
+  const unbindable = { ipv4: "192.0.2.1", magicDnsName: "unreachable.tailnet.ts.net" };
+  const pending = await reconcileAfterFailure({}, unbindable);
+  assert.deepEqual(pending.hosts, ["127.0.0.1"]);
+  assert.equal(pending.network_stale, undefined);
+  assert.equal((await reconcileAfterFailure({}, TAILSCALE_COMMAND_FAILED)).network_stale, undefined);
+  assert.equal((await reconcileAfterFailure({}, null)).network_stale, undefined);
+  assert.equal((await reconcileAfterFailure({ hosts: ["127.0.0.1"] }, unbindable)).network_stale, undefined);
 });
 
 test("reconciliation distinguishes incomplete Tailscale from down state", async () => {
@@ -1752,6 +1837,117 @@ test("session URLs use the configured linkHost while binding to loopback", async
     const body = await res.json();
 
     assert.match(body.url, new RegExp(`^http://host\\.example:${server.port}/session/`));
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAVISH_AXI_PUBLIC_URL overrides link-host and MagicDNS at both link-building sites", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-public-url-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body>review</body></html>");
+  try {
+    for (const tailscale of [null, { ipv4: "127.0.0.1", magicDnsName: "review.example.ts.net" }]) {
+      const server = await serve({
+        port: 0,
+        stateFile: path.join(dir, "state.json"),
+        env: { LAVISH_AXI_PUBLIC_URL: "https://lavish.example.test:8443", LAVISH_AXI_LINK_HOST: "link.example.test" },
+        detectTailscale: async () => tailscale,
+        idleTimeoutMs: null,
+      });
+      try {
+        assert.deepEqual(
+          server.addresses.map(({ address }) => address),
+          ["127.0.0.1"],
+        );
+        const opened = await rawRequest(server.port, "/api/sessions", {
+          method: "POST",
+          body: JSON.stringify({ file: artifact, noGate: true }),
+        });
+        assert.equal(opened.status, 200);
+        const { key, url } = JSON.parse(opened.body);
+        assert.equal(url, `https://lavish.example.test:8443/session/${key}?no-gate=1`);
+        const stored = await new SessionStore(path.join(dir, "state.json")).findByKey(key);
+        assert.equal(stored.url, `https://lavish.example.test:8443/session/${key}`);
+        const missing = await rawRequest(server.port, "/session/missing", { headers: { accept: "text/html" } });
+        assert.equal(missing.status, 404);
+        assert.ok(missing.body.includes('href="https://lavish.example.test:8443/"'));
+        const denied = await rawRequest(server.port, `/session/${key}`, {
+          host: "evil.example.test",
+          headers: { accept: "text/html" },
+        });
+        assert.equal(denied.status, 403);
+        assert.ok(denied.body.includes(`href="https://lavish.example.test:8443/session/${key}"`));
+      } finally {
+        await server.close();
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an invalid LAVISH_AXI_PUBLIC_URL fails before binding", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-public-url-"));
+  try {
+    await assert.rejects(async () => {
+      const server = await serve({
+        port: 0,
+        stateFile: path.join(dir, "state.json"),
+        env: { LAVISH_AXI_HOST: "127.0.0.1", LAVISH_AXI_PUBLIC_URL: "https://lavish.example.test/sub" },
+      });
+      await server.close();
+    }, /LAVISH_AXI_PUBLIC_URL must be an http\(s\) origin/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAVISH_AXI_PUBLIC_URL auto-allows its host without weakening the same-origin guard", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-public-url-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body>review</body></html>");
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_HOST: "127.0.0.1", LAVISH_AXI_PUBLIC_URL: "https://lavish.example.test:8443" },
+    idleTimeoutMs: null,
+  });
+  try {
+    const opened = await rawRequest(server.port, "/api/sessions", {
+      method: "POST",
+      body: JSON.stringify({ file: artifact }),
+    });
+    const { key } = JSON.parse(opened.body);
+    assert.equal((await rawRequest(server.port, `/session/${key}`, { host: "lavish.example.test:8443" })).status, 200);
+    assert.equal((await rawRequest(server.port, "/health", { host: "evil.example.test" })).status, 403);
+    const headers = { origin: "https://lavish.example.test:8443" };
+    const body = JSON.stringify({ prompts: [{ prompt: "proxy feedback", tag: "message" }] });
+    assert.equal(
+      (
+        await rawRequest(server.port, `/api/${key}/prompts`, {
+          method: "POST",
+          host: "lavish.example.test:8443",
+          headers,
+          body,
+        })
+      ).status,
+      403,
+    );
+    headers["x-forwarded-host"] = "lavish.example.test:8443";
+    headers["x-forwarded-proto"] = "https";
+    assert.equal((await rawRequest(server.port, `/api/${key}/prompts`, { method: "POST", headers, body })).status, 200);
+    assert.equal(
+      (
+        await rawRequest(server.port, `/api/${key}/prompts`, {
+          method: "POST",
+          headers: { ...headers, origin: "https://evil.example.test" },
+          body,
+        })
+      ).status,
+      403,
+    );
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
@@ -2065,6 +2261,47 @@ test("wildcard hosts accept proxied prompts but still reject malformed authoriti
   }
 });
 
+// VISION: the artifact stays the author's - serving it adds one script tag and
+// nothing else. The revision legend reads its registry from the artifact, so
+// this guards that reading it never became rewriting it: a parse-and-reserialize
+// pass would silently reflow the whitespace inside <pre>, changing what the
+// reviewer sees versus opening the saved file directly.
+test("serving an artifact with a revision registry adds one script tag and changes nothing else", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  const source = [
+    "<!doctype html>",
+    "<html><head><title>t</title></head><body>",
+    '<script type="application/json" data-lavish-revisions>',
+    '[{"id":"r1","label":"First pass","summary":"Tightened the pricing copy"}]',
+    "</script>",
+    '<section data-lavish-revision="r1" id="pricing">Pricing</section>',
+    "<pre>  indented\n\tand   spaced\n</pre>",
+    "</body></html>",
+  ].join("\n");
+  await writeFile(artifact, source);
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  const base = `http://127.0.0.1:${server.port}`;
+  try {
+    const { key } = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((res) => res.json());
+
+    const load = await beginArtifactLoad(base, key);
+    const served = await fetch(artifactLoadUrl(base, key, load)).then((res) => res.text());
+
+    const injected = served.match(/<script src="\/sdk\.js\?[^"]*"><\/script>/g);
+    assert.equal(injected?.length, 1);
+    assert.equal(served.replace(injected[0], ""), source);
+    assert.ok(served.includes("<pre>  indented\n\tand   spaced\n</pre>"));
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 // Regression: with no framing headers an attacker page could frame the chrome
 // to obtain a window handle to it (and a clickjacking surface over Send).
 test("the session chrome page refuses to be framed", async () => {
@@ -2093,6 +2330,107 @@ test("the session chrome page refuses to be framed", async () => {
     assert.equal(framed.headers.get("x-frame-options"), null);
   } finally {
     await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// #383: an operator behind a reverse proxy can name the public hostnames whose
+// chrome responses drop the framing headers so the proxy owns framing policy.
+// Direct listeners must keep refusing to be framed (the #389 review gap).
+test("LAVISH_AXI_ALLOW_FRAMING suppresses chrome framing headers only for listed proxied hosts", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  try {
+    const artifact = path.join(dir, "artifact.html");
+    await writeFile(artifact, "<!doctype html><html><body><h1>hi</h1></body></html>");
+    const server = await serve({
+      env: { LAVISH_AXI_ALLOW_FRAMING: "Proxy.Example" },
+      port: 0,
+      stateFile: path.join(dir, "state.json"),
+      version: "9.9.9-test",
+      host: "127.0.0.1",
+      linkHost: "127.0.0.1",
+      allowedHosts: ["proxy.example", "other.example"],
+    });
+    try {
+      const { key } = await fetch(`http://127.0.0.1:${server.port}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: artifact }),
+      }).then((res) => res.json());
+      const chrome = (host, headers = {}) => rawRequest(server.port, `/session/${key}`, { host, headers });
+      const assertFramable = (res, label) => {
+        assert.equal(res.status, 200, label);
+        assert.equal(res.headers["x-frame-options"], undefined, label);
+        assert.equal(res.headers["content-security-policy"], undefined, label);
+      };
+      const assertDenied = (res, label) => {
+        assert.equal(res.status, 200, label);
+        assert.equal(res.headers["x-frame-options"], "DENY", label);
+        assert.match(String(res.headers["content-security-policy"]), /frame-ancestors 'none'/, label);
+      };
+
+      const loopback = `127.0.0.1:${server.port}`;
+      assertFramable(
+        await chrome(loopback, { "x-forwarded-host": "proxy.example" }),
+        "proxy sends upstream Host and the listed public X-Forwarded-Host",
+      );
+      assertFramable(
+        await chrome(loopback, { "x-forwarded-host": "evil.example, proxy.example:443" }),
+        "outermost X-Forwarded-Host decides, as in the Host allowlist",
+      );
+      assertFramable(await chrome(`proxy.example:${server.port}`), "proxy preserves the listed Host");
+      assertDenied(await chrome(loopback), "direct loopback request");
+      assertDenied(
+        await chrome(`proxy.example:${server.port}`, { "x-forwarded-host": "other.example" }),
+        "an unlisted outermost X-Forwarded-Host keeps DENY even when Host is listed",
+      );
+      assertDenied(
+        await chrome(loopback, { "x-forwarded-host": "proxy.example, other.example" }),
+        "an unlisted outermost X-Forwarded-Host keeps DENY",
+      );
+    } finally {
+      await server.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAVISH_AXI_ALLOW_FRAMING without a hostname keeps the chrome refusing to be framed", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  try {
+    const artifact = path.join(dir, "artifact.html");
+    await writeFile(artifact, "<!doctype html><html><body><h1>hi</h1></body></html>");
+    for (const value of ["", "   ", "*"]) {
+      const server = await serve({
+        env: { LAVISH_AXI_ALLOW_FRAMING: value },
+        port: 0,
+        stateFile: path.join(dir, "state.json"),
+        version: "9.9.9-test",
+        host: "127.0.0.1",
+        linkHost: "127.0.0.1",
+        allowedHosts: ["proxy.example"],
+      });
+      try {
+        const { key } = await fetch(`http://127.0.0.1:${server.port}/api/sessions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ file: artifact }),
+        }).then((res) => res.json());
+        for (const headers of [{}, { "x-forwarded-host": "proxy.example" }]) {
+          const res = await rawRequest(server.port, `/session/${key}`, {
+            host: `127.0.0.1:${server.port}`,
+            headers,
+          });
+          assert.equal(res.status, 200);
+          assert.equal(res.headers["x-frame-options"], "DENY", JSON.stringify({ value, headers }));
+          assert.match(String(res.headers["content-security-policy"]), /frame-ancestors 'none'/);
+        }
+      } finally {
+        await server.close();
+      }
+    }
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -2309,21 +2647,30 @@ test("allowsAllHosts detects the '*' opt-out sentinel", () => {
   assert.equal(allowsAllHosts([]), false);
 });
 
-test("serve rejects fast when the bind host is unavailable", async () => {
+test("serve falls back promptly when the bind host is unavailable", async () => {
+  // This used to reject with EADDRNOTAVAIL, which is what took the whole server down whenever a
+  // pinned LAVISH_AXI_HOST was momentarily gone - no listener, and no agent able to heal it. The
+  // property this test has always really guarded is that the attempt stays BOUNDED, so that is
+  // what it asserts now; the fallback's reachability is owned by server-bind-durability.test.js.
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const startedAt = Date.now();
   try {
-    await assert.rejects(
-      serve({
-        port: 0,
-        stateFile: path.join(dir, "state.json"),
-        version: "9.9.9-test",
-        host: "192.0.2.1",
-      }),
-      (error) => {
-        const code = /** @type {NodeJS.ErrnoException} */ (error).code;
-        return code === "EADDRNOTAVAIL" || code === "EADDRINUSE";
-      },
-    );
+    const server = await serve({
+      port: 0,
+      stateFile: path.join(dir, "state.json"),
+      version: "9.9.9-test",
+      env: {},
+      detectTailscale: async () => null,
+      host: "192.0.2.1",
+      log: () => {},
+      idleTimeoutMs: null,
+    });
+    try {
+      assert.deepEqual(server.hosts, ["127.0.0.1"]);
+      assert.ok(Date.now() - startedAt < 5000, "the bind retry budget must stay bounded");
+    } finally {
+      await server.close();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -2466,6 +2813,140 @@ test("/artifact still rejects lexical .. traversal that reaches the server unnor
   } finally {
     await server.close();
     await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("/api/sessions refuses a non-HTML path so its directory cannot become an artifact tree", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const secret = path.join(dir, "secret.txt");
+  await writeFile(secret, "outside-secret\n");
+  await writeFile(path.join(dir, ".env"), "hidden-secret\n");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const created = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: secret }),
+    });
+    const body = await created.json();
+    assert.equal(created.status, 400);
+    assert.equal(body.status, "error");
+    assert.equal(body.code, "VALIDATION_ERROR");
+    assert.match(body.error, /HTML file/);
+
+    const key = sessionKey(await canonicalFile(secret));
+    const leak = await fetch(`${base}/artifact/${key}/.env`);
+    assert.equal(leak.status, 404);
+    assert.doesNotMatch(await leak.text(), /hidden-secret/);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("/api/sessions refuses an HTML symlink to a non-HTML file", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const secret = path.join(dir, "secret.txt");
+  const decoy = path.join(dir, "decoy.html");
+  await writeFile(secret, "outside-secret\n");
+  await symlink(secret, decoy);
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const created = await fetch(`http://127.0.0.1:${server.port}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: decoy }),
+    });
+    const body = await created.json();
+    assert.equal(created.status, 400);
+    assert.equal(body.code, "VALIDATION_ERROR");
+    assert.match(body.error, /HTML file/);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("/artifact serves same-tree assets for an HTML session", async () => {
+  const parent = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const dir = path.join(parent, ".lavish");
+  const assetDir = path.join(dir, "assets");
+  const artifact = path.join(dir, "artifact.html");
+  await mkdir(dir);
+  await mkdir(assetDir);
+  await writeFile(
+    artifact,
+    '<!doctype html><html><head><link rel="stylesheet" href="assets/style.css"></head><body><a href="about.html">about</a></body></html>',
+  );
+  await writeFile(path.join(assetDir, "style.css"), "body { color: rgb(1 2 3); }\n");
+  await writeFile(path.join(dir, "about.htm"), "<!doctype html><html><body>about</body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const sessionRes = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    });
+    assert.equal(sessionRes.status, 200);
+    const session = await sessionRes.json();
+    const load = await beginArtifactLoad(base, session.key);
+    const documentResponse = await fetch(artifactLoadUrl(base, session.key, load));
+    const css = await fetch(`${base}/artifact/${session.key}/assets/style.css`);
+    const page = await fetch(`${base}/artifact/${session.key}/about.htm`);
+
+    assert.equal(documentResponse.status, 200);
+    assert.match(await documentResponse.text(), /<a href="about.html">about<\/a>/);
+    assert.equal(css.status, 200);
+    assert.equal(await css.text(), "body { color: rgb(1 2 3); }\n");
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /about/);
+  } finally {
+    await server.close();
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("leftover non-HTML sessions are refused before any session.file content read", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const secret = path.join(dir, "secret.txt");
+  await writeFile(secret, "outside-secret\n");
+  await writeFile(path.join(dir, ".env"), "hidden-secret\n");
+  const absolute = await canonicalFile(secret);
+  const key = sessionKey(absolute);
+  await writeFile(
+    path.join(dir, "state.json"),
+    `${JSON.stringify({ sessions: { [key]: { key, file: absolute, url: "http://127.0.0.1/session/test", status: "open" } } }, null, 2)}\n`,
+  );
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const documentResponse = await fetch(`${base}/artifact/${key}/index.html`);
+    const sibling = await fetch(`${base}/artifact/${key}/.env`);
+    const exported = await fetch(`${base}/api/${key}/export`);
+    const shared = await fetch(`${base}/api/${key}/share`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({}),
+    });
+    const mermaid = await fetch(`${base}/api/${key}/mermaid-sources`);
+    const chrome = await fetch(`${base}/session/${key}`);
+    assert.equal(documentResponse.status, 403);
+    assert.doesNotMatch(await documentResponse.text(), /outside-secret/);
+    assert.equal(sibling.status, 403);
+    assert.doesNotMatch(await sibling.text(), /hidden-secret/);
+    assert.equal(exported.status, 403);
+    assert.doesNotMatch(await exported.text(), /outside-secret/);
+    assert.equal(shared.status, 403);
+    assert.doesNotMatch(await shared.text(), /outside-secret/);
+    assert.equal(mermaid.status, 403);
+    assert.doesNotMatch(await mermaid.text(), /outside-secret/);
+    assert.equal(chrome.status, 403);
+    assert.doesNotMatch(await chrome.text(), /outside-secret/);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -2990,8 +3471,11 @@ test("a refreshed chrome receives a new handoff and establishes the newest load"
     const restartedChrome = chromeSessionData(
       await fetch(`${restartedBase}/session/${key}`).then((response) => response.text()),
     );
-    assert.equal(restartedChrome.initialArtifactLoadToken, "");
-    assert.equal((await fetch(artifactLoadUrl(restartedBase, key, refreshedLoad))).status, 409);
+    // The replacement server adopts the live load from state.json, so a chrome that renders
+    // against it is handed the same token the previous server issued, and the artifact the
+    // reviewer already has open keeps answering.
+    assert.equal(restartedChrome.initialArtifactLoadToken, refreshedLoad.artifact_load_token);
+    assert.equal((await fetch(artifactLoadUrl(restartedBase, key, refreshedLoad))).status, 200);
     const restartedLoad = await fetch(`${restartedBase}/api/${key}/artifact-loads/begin`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -3003,6 +3487,50 @@ test("a refreshed chrome receives a new handoff and establishes the newest load"
     }).then((response) => response.json());
     assert.equal(restartedLoad.artifact_revision, refreshedLoad.artifact_revision + 1);
     assert.equal((await fetch(artifactLoadUrl(restartedBase, key, restartedLoad))).status, 200);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Issue #369: an `npx -y lavish-axi ...` that resolves a newer CLI restarts the server under a
+// reviewer who never asked for it. Every open review then answered 409 "Artifact load expired"
+// and the chrome showed an empty middle, which reads as the page being gone.
+test("a live artifact load survives the server restart the reviewer never asked for", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const stateFile = path.join(dir, "state.json");
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  let server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const open = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    });
+    const { key } = await open.json();
+    const load = await beginArtifactLoad(base, key);
+    assert.equal((await fetch(artifactLoadUrl(base, key, load))).status, 200);
+
+    await server.close();
+    server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
+    const restartedBase = `http://127.0.0.1:${server.port}`;
+
+    // The open tab re-requests with the token it is already holding: the document, its probe,
+    // and the SDK the document boots all have to keep answering it.
+    assert.equal((await fetch(artifactLoadUrl(restartedBase, key, load))).status, 200);
+    assert.equal((await fetch(artifactLoadUrl(restartedBase, key, load, { probe: true }))).status, 200);
+    const sdk = await fetch(
+      `${restartedBase}/sdk.js?key=${key}&artifact_revision=${load.artifact_revision}&artifact_load_token=${encodeURIComponent(load.artifact_load_token)}`,
+    );
+    assert.equal(sdk.status, 200);
+
+    // Only the restart stopped fencing the old token. A newer begun load still does.
+    const newer = await beginArtifactLoad(restartedBase, key);
+    assert.notEqual(newer.artifact_load_token, load.artifact_load_token);
+    assert.equal((await fetch(artifactLoadUrl(restartedBase, key, newer))).status, 200);
+    assert.equal((await fetch(artifactLoadUrl(restartedBase, key, load))).status, 409);
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
@@ -3126,7 +3654,7 @@ test("stale diagnostic passes are ignored after a newer artifact load", async ()
   }
 });
 
-test("stale layout prompts return a conflict without entering feedback", async () => {
+test("stale layout prompts alone return 409 and a mixed Send & End delivers only the valid feedback", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const artifact = path.join(dir, "artifact.html");
   await writeFile(artifact, "<!doctype html><html><body></body></html>");
@@ -3189,6 +3717,49 @@ test("stale layout prompts return a conflict without entering feedback", async (
         .status,
       "waiting",
     );
+
+    const poll = () =>
+      fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=100`).then((res) => res.json());
+    const postMixed = () =>
+      fetch(`${base}/api/${key}/prompts`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify({
+          endSession: true,
+          prompts: [
+            { ...prepared.prompt, tag: "layout-warnings", prompt_id: "stale" },
+            { prompt: "Keep the chart", tag: "message", prompt_id: "note" },
+          ],
+        }),
+      });
+    const mixed = await postMixed();
+    assert.equal(mixed.status, 200);
+    const queued = await mixed.json();
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.pending_prompts, 1);
+    assert.deepEqual(queued.rejected_warning_ids, [recorded.warnings[0].id]);
+    assert.deepEqual(queued.rejected_prompt_ids, ["stale"]);
+    assert.equal(queued.warnings[0].status, "resolved");
+    assert.deepEqual(
+      queued.chat.map((entry) => entry.prompt_id),
+      ["note"],
+    );
+    const feedback = await poll();
+    assert.equal(feedback.status, "feedback");
+    assert.deepEqual(
+      feedback.prompts.map((prompt) => prompt.prompt),
+      ["Keep the chart"],
+    );
+    assert.ok(!feedback.session_ended);
+    const retry = await postMixed();
+    assert.equal(retry.status, 409);
+    const retryConflict = await retry.json();
+    assert.deepEqual(retryConflict.rejected_prompt_ids, ["stale"]);
+    assert.deepEqual(
+      retryConflict.chat.map((entry) => entry.prompt_id),
+      ["note"],
+    );
+    assert.equal((await poll()).status, "waiting");
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
@@ -3318,6 +3889,7 @@ test("long-poll sends heartbeat bytes before feedback arrives", async () => {
       fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}`, { signal: controller.signal }),
       new Promise((_, reject) => setTimeout(() => reject(new Error("poll did not send headers")), 500)),
     ]);
+    assert.equal(res.headers.get("lavish-poll-state"), "listening");
     const reader = res.body.getReader();
     try {
       const decoder = new TextDecoder();
@@ -3353,8 +3925,113 @@ test("/chrome-client.js serves the extracted chrome client script", async () => 
     assert.equal(res.status, 200);
     assert.match(res.headers.get("content-type") || "", /application\/javascript/);
     assert.match(body, /const sessionData/);
-    assert.match(body, /new EventSource\("\/events\/" \+ key\)/);
   } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("event WebSocket preserves initial state and named live-event semantics", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    const socket = new WebSocket(`ws://127.0.0.1:${server.port}/events/${opened.key}`, { origin: base });
+    const messages = on(socket, "message");
+    const nextMessage = async () => JSON.parse(String((await messages.next()).value[0]));
+    await once(socket, "open");
+    assert.deepEqual(await nextMessage(), {
+      type: "chat-sync",
+      data: { chat: [], ack_ids: [], chat_revision: 0 },
+    });
+    assert.deepEqual(await nextMessage(), { type: "agent-presence", data: { state: "waiting" } });
+
+    const reply = await fetch(`${base}/api/${opened.key}/agent-reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "live reply" }),
+    });
+    assert.equal(reply.status, 200);
+    const replyEvent = await nextMessage();
+    assert.equal(replyEvent.type, "agent-reply");
+    assert.deepEqual(
+      { ...replyEvent.data, at: undefined },
+      { role: "agent", text: "live reply", html: "<p>live reply</p>", at: undefined },
+    );
+    assert.ok(Number.isFinite(Date.parse(replyEvent.data.at)));
+    const replySync = await nextMessage();
+    assert.equal(replySync.type, "chat-sync");
+    assert.deepEqual(replySync.data.ack_ids, []);
+    assert.equal(replySync.data.chat_revision, 1);
+    assert.deepEqual(replySync.data.chat, [replyEvent.data]);
+    await messages.return();
+    socket.close();
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("event WebSocket rejects foreign and missing browser origins", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    for (const headers of [
+      { origin: "http://attacker.example" },
+      {},
+      { referer: base },
+      { origin: base, host: "attacker.example" },
+      { origin: base, "x-forwarded-host": "attacker.example" },
+    ]) {
+      const status = await new Promise((resolve, reject) => {
+        const socket = new WebSocket(`ws://127.0.0.1:${server.port}/events/0123456789abcdef`, { headers });
+        socket.once("unexpected-response", (_request, response) => resolve(response.statusCode));
+        socket.once("open", () => reject(new Error("untrusted WebSocket origin was accepted")));
+        socket.once("error", () => {});
+      });
+      assert.equal(status, 403);
+    }
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("event WebSocket validates a reverse proxy's forwarded origin", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    allowedHosts: ["review.example"],
+  });
+  let socket;
+  try {
+    socket = new WebSocket(`ws://127.0.0.1:${server.port}/events/0123456789abcdef`, {
+      origin: "https://review.example",
+      headers: {
+        "x-forwarded-host": "review.example",
+        "x-forwarded-proto": "https",
+      },
+    });
+    await new Promise((resolve, reject) => {
+      socket.once("open", resolve);
+      socket.once("error", reject);
+      socket.once("unexpected-response", (_request, response) =>
+        reject(new Error(`proxied WebSocket was rejected with ${response.statusCode}`)),
+      );
+    });
+    assert.equal(socket.readyState, WebSocket.OPEN);
+  } finally {
+    socket?.close();
     await server.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -4017,20 +4694,69 @@ test("POST /shutdown stops the listener so the client can spawn a fresh server",
   }
 });
 
-// Collects a chrome's SSE stream until the server ends it, which is what a shutdown does.
+for (const initializeFailure of [false, true]) {
+  test(
+    `${initializeFailure ? "initialization failure" : "shutdown"} terminates an event WebSocket that ignores the close handshake`,
+    { timeout: 5000 },
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+      const stateFile = path.join(dir, "state.json");
+      if (initializeFailure) await writeFile(stateFile, "invalid json");
+      const server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
+      const socket = netConnect(server.port, "127.0.0.1");
+      try {
+        await once(socket, "connect");
+        socket.write(
+          [
+            "GET /events/0123456789abcdef HTTP/1.1",
+            `Host: 127.0.0.1:${server.port}`,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==",
+            "Sec-WebSocket-Version: 13",
+            `Origin: http://127.0.0.1:${server.port}`,
+            "",
+            "",
+          ].join("\r\n"),
+        );
+        const response = await new Promise((resolve, reject) => {
+          let received = "";
+          const onData = (chunk) => {
+            received += chunk.toString("latin1");
+            if (!received.includes("\r\n\r\n")) return;
+            socket.off("data", onData);
+            resolve(received);
+          };
+          socket.on("data", onData);
+          socket.once("error", reject);
+        });
+        assert.match(response, /^HTTP\/1\.1 101 Switching Protocols\r\n/);
+
+        if (initializeFailure) {
+          await once(socket, "close", { signal: AbortSignal.timeout(1000) });
+        } else {
+          const closing = server.close();
+          await expectDoneWithin(server, 1000);
+          await closing;
+        }
+      } finally {
+        socket.destroy();
+        await server.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+}
+
 async function collectEventStream(base, key) {
-  const controller = new AbortController();
-  const res = await fetch(`${base}/events/${key}`, { signal: controller.signal });
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
+  const socket = new WebSocket(`${base.replace(/^http/, "ws")}/events/${key}`, { origin: base });
   let text = "";
-  const finished = (async () => {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) return text;
-      text += decoder.decode(value, { stream: true });
-    }
-  })();
+  socket.on("message", (raw) => {
+    const message = JSON.parse(String(raw));
+    text += `event: ${message.type}\ndata: ${JSON.stringify(message.data)}\n\n`;
+  });
+  await once(socket, "open");
+  const finished = once(socket, "close").then(() => text);
   return {
     finished: () =>
       Promise.race([
@@ -4038,7 +4764,7 @@ async function collectEventStream(base, key) {
         new Promise((_, reject) => setTimeout(() => reject(new Error("event stream never closed")), 2000)),
       ]),
     close() {
-      controller.abort();
+      socket.close();
     },
   };
 }
@@ -4167,6 +4893,20 @@ test("resolveIdleTimeoutMs defaults, parses, and only explicit opt-outs disable"
   assert.equal(resolveIdleTimeoutMs({ LAVISH_AXI_IDLE_TIMEOUT_MS: "-1" }), 30 * 60_000);
   assert.equal(resolveIdleTimeoutMs({ LAVISH_AXI_IDLE_TIMEOUT_MS: "30000ms" }), 30 * 60_000);
   assert.equal(resolveIdleTimeoutMs({ LAVISH_AXI_IDLE_TIMEOUT_MS: "later" }), 30 * 60_000);
+  // Node's setTimeout ceiling is 2^31-1 ms; larger delays fire after 1ms instead.
+  assert.equal(resolveIdleTimeoutMs({ LAVISH_AXI_IDLE_TIMEOUT_MS: "3000000000" }), 2 ** 31 - 1);
+});
+
+test("resolveBrowserDisconnectGraceMs defaults, parses, and only explicit opt-outs disable", () => {
+  assert.equal(resolveBrowserDisconnectGraceMs({}), 10_000);
+  assert.equal(resolveBrowserDisconnectGraceMs({ LAVISH_AXI_DISCONNECT_GRACE_MS: "" }), 10_000);
+  assert.equal(resolveBrowserDisconnectGraceMs({ LAVISH_AXI_DISCONNECT_GRACE_MS: " 120000 " }), 120_000);
+  assert.equal(resolveBrowserDisconnectGraceMs({ LAVISH_AXI_DISCONNECT_GRACE_MS: "0" }), null);
+  assert.equal(resolveBrowserDisconnectGraceMs({ LAVISH_AXI_DISCONNECT_GRACE_MS: "OFF" }), null);
+  assert.equal(resolveBrowserDisconnectGraceMs({ LAVISH_AXI_DISCONNECT_GRACE_MS: "-1" }), 10_000);
+  assert.equal(resolveBrowserDisconnectGraceMs({ LAVISH_AXI_DISCONNECT_GRACE_MS: "30000ms" }), 10_000);
+  assert.equal(resolveBrowserDisconnectGraceMs({ LAVISH_AXI_DISCONNECT_GRACE_MS: "later" }), 10_000);
+  assert.equal(resolveBrowserDisconnectGraceMs({ LAVISH_AXI_DISCONNECT_GRACE_MS: "3000000000" }), 2 ** 31 - 1);
 });
 
 async function expectDoneWithin(server, ms) {
@@ -4198,7 +4938,7 @@ test("server shuts itself down after the idle timeout with no connections", asyn
   }
 });
 
-test("an open SSE connection keeps the server alive past the idle timeout", async () => {
+test("the legacy event stream requests a full-chrome migration and closes", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const artifact = path.join(dir, "artifact.html");
   await writeFile(artifact, "<!doctype html><html><body></body></html>");
@@ -4208,7 +4948,6 @@ test("an open SSE connection keeps the server alive past the idle timeout", asyn
     version: "9.9.9-test",
     idleTimeoutMs: 500,
   });
-  const controller = new AbortController();
   try {
     const base = `http://127.0.0.1:${server.port}`;
     const open = await fetch(`${base}/api/sessions`, {
@@ -4217,18 +4956,46 @@ test("an open SSE connection keeps the server alive past the idle timeout", asyn
       body: JSON.stringify({ file: artifact }),
     });
     const { key } = await open.json();
-    // Hold an SSE connection open so the server is never idle.
-    const sse = fetch(`${base}/events/${key}`, { signal: controller.signal });
-    sse.catch(() => {});
-    await sse;
-    await new Promise((resolve) => setTimeout(resolve, 750));
-    const health = await fetch(`${base}/health`);
-    assert.equal(health.status, 200);
-    // Dropping the connection lets the idle timer fire and shut the server down.
-    controller.abort();
+    const response = await fetch(`${base}/events/${key}`, { headers: { accept: "text/event-stream" } });
+    assert.equal(response.headers.get("connection"), "close");
+    assert.equal(await response.text(), 'event: chrome-reload\ndata: {"reason":"server-restarted"}\n\n');
     await expectDoneWithin(server, 2000);
   } finally {
-    controller.abort();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an open event WebSocket keeps the server alive past the idle timeout", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    idleTimeoutMs: 500,
+  });
+  let socket;
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    socket = new WebSocket(`ws://127.0.0.1:${server.port}/events/${opened.key}`, { origin: base });
+    await new Promise((resolve, reject) => {
+      socket.once("open", resolve);
+      socket.once("error", reject);
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    assert.equal((await fetch(`${base}/health`)).status, 200);
+    socket.close();
+    await expectDoneWithin(server, 2000);
+  } finally {
+    socket?.close();
     await server.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -4554,6 +5321,7 @@ test("send-and-end prompt submissions wake active polls with ended attribution",
       assert.equal(feedback.session_ended, true);
       assert.equal(feedback.ended_by, "user");
       assert.equal(feedback.prompts.length, 1);
+      assert.equal(await presence.next(), "working");
       assert.equal(await presence.next(), "waiting");
 
       const ended = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`);
@@ -4607,7 +5375,188 @@ test("ending an active poll without final feedback leaves presence waiting", asy
   }
 });
 
-test("SSE agent-presence reflects waiting, listening, and working transitions", async () => {
+test("closing the last review WebSocket releases an active poll without ending the session", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    browserDisconnectGraceMs: 20,
+  });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    const firstBrowser = await startPresenceStream(base, opened.key);
+    const lastBrowser = await startPresenceStream(base, opened.key);
+    assert.equal(await firstBrowser.next(), "waiting");
+    assert.equal(await lastBrowser.next(), "waiting");
+
+    let pollSettled = false;
+    const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}`, { signal: AbortSignal.timeout(1000) })
+      .then((response) => response.json())
+      .finally(() => {
+        pollSettled = true;
+      });
+    assert.equal(await firstBrowser.next(), "listening");
+    assert.equal(await lastBrowser.next(), "listening");
+    await firstBrowser.close();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(pollSettled, false, "closing one of two review windows must not release the poll");
+    await lastBrowser.close();
+
+    assert.deepEqual(await poll, { status: "browser_disconnected" });
+    const stillOpen = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`).then(
+      (response) => response.json(),
+    );
+    assert.deepEqual(stillOpen, { status: "waiting" });
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAVISH_AXI_DISCONNECT_GRACE_MS sets the reconnect grace a served poll waits out", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({
+    env: { ...process.env, LAVISH_AXI_DISCONNECT_GRACE_MS: "20" },
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+  });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    const browser = await startPresenceStream(base, opened.key);
+    assert.equal(await browser.next(), "waiting");
+    // A poll that outlives the 20ms grace but not the 10s default proves the env value was used.
+    const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=1000`).then((response) =>
+      response.json(),
+    );
+    assert.equal(await browser.next(), "listening");
+    await browser.close();
+    assert.deepEqual(await poll, { status: "browser_disconnected" });
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAVISH_AXI_DISCONNECT_GRACE_MS=off keeps an active poll waiting after the last review disconnects", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({
+    env: { ...process.env, LAVISH_AXI_DISCONNECT_GRACE_MS: "off" },
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+  });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    const browser = await startPresenceStream(base, opened.key);
+    assert.equal(await browser.next(), "waiting");
+    const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=150`).then((response) =>
+      response.json(),
+    );
+    assert.equal(await browser.next(), "listening");
+    await browser.close();
+    assert.deepEqual(await poll, { status: "waiting" }, "with the grace off only the poll's own timeout ends it");
+    const next = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`).then((response) =>
+      response.json(),
+    );
+    assert.deepEqual(next, { status: "waiting" }, "no stale browser_disconnected may be left for a later poll");
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a poll that starts after a browser disconnect receives its own full wait", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    browserDisconnectGraceMs: 120,
+  });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    const browser = await startPresenceStream(base, opened.key);
+    assert.equal(await browser.next(), "waiting");
+    await browser.close();
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const poll = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=80`);
+    assert.deepEqual(await poll.json(), { status: "waiting" });
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a review WebSocket reconnect within the grace period keeps the active poll waiting", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    version: "9.9.9-test",
+    browserDisconnectGraceMs: 100,
+  });
+  let reconnected = null;
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    const browser = await startPresenceStream(base, opened.key);
+    assert.equal(await browser.next(), "waiting");
+
+    const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=180`).then((response) =>
+      response.json(),
+    );
+    assert.equal(await browser.next(), "listening");
+    await browser.close();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    reconnected = await startPresenceStream(base, opened.key);
+    assert.equal(await reconnected.next(), "listening");
+
+    assert.deepEqual(await poll, { status: "waiting" });
+  } finally {
+    await reconnected?.close();
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("event WebSocket agent-presence reflects waiting, listening, and working transitions", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const artifact = path.join(dir, "artifact.html");
   await (await import("node:fs/promises")).writeFile(artifact, "<!doctype html><html><body></body></html>");
@@ -4621,48 +5570,12 @@ test("SSE agent-presence reflects waiting, listening, and working transitions", 
     });
     const { key } = await open.json();
 
-    const presenceEvents = [];
-    const presenceWaiters = [];
-    const presenceController = new AbortController();
-    const presenceFetch = fetch(`${base}/events/${key}`, { signal: presenceController.signal }).then(async (res) => {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let lines;
-        while ((lines = buffer.match(/^event: agent-presence\ndata: (.+)\n\n/m))) {
-          const data = JSON.parse(lines[1]);
-          presenceEvents.push(data.state);
-          buffer = buffer.replace(lines[0], "");
-          const waiter = presenceWaiters.shift();
-          if (waiter) waiter(data.state);
-        }
-      }
-    });
-    presenceFetch.catch(() => {});
-
-    const waitForPresence = () =>
-      new Promise((resolve) => {
-        if (presenceEvents.length > waitForPresence.lastIndex) {
-          waitForPresence.lastIndex++;
-          resolve(presenceEvents[waitForPresence.lastIndex - 1]);
-          return;
-        }
-        presenceWaiters.push((state) => {
-          waitForPresence.lastIndex = presenceEvents.length;
-          resolve(state);
-        });
-      });
-    waitForPresence.lastIndex = 0;
-
-    const initial = await waitForPresence();
-    assert.equal(initial, "waiting", "first SSE handshake should report waiting before any poll");
+    const presence = await startPresenceStream(base, key);
+    const initial = await presence.next();
+    assert.equal(initial, "waiting", "first WebSocket handshake should report waiting before any poll");
 
     const pollPromise = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}`).then((res) => res.json());
-    const listening = await waitForPresence();
+    const listening = await presence.next();
     assert.equal(listening, "listening", "should switch to listening when poll attaches");
 
     await fetch(`${base}/api/${key}/prompts`, {
@@ -4672,18 +5585,193 @@ test("SSE agent-presence reflects waiting, listening, and working transitions", 
     });
     await pollPromise;
 
-    const working = await waitForPresence();
+    const working = await presence.next();
     assert.equal(working, "working", "should switch to working when poll releases after at least one attach");
 
-    presenceController.abort();
-    await presenceFetch.catch(() => {});
+    await presence.close();
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("SSE handshake reports waiting on a fresh session that never had a poll", async () => {
+test("exclusive listener ownership rejects a loser and reports a takeover", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  const stateFile = path.join(dir, "state.json");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const open = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    });
+    const { key } = await open.json();
+    const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-7`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const health = await fetch(`${base}/health`).then((response) => response.json());
+    assert.deepEqual(
+      health.listeners.map((listener) => listener.label),
+      ["worker-7"],
+    );
+    const state = JSON.parse(await readFile(stateFile, "utf8"));
+    assert.equal("listener" in state.sessions[key], false);
+    const refused = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-8`);
+    assert.equal(refused.status, 409);
+    const refusedBody = await refused.json();
+    assert.equal(refusedBody.code, "LISTENER_ACTIVE");
+    assert.equal(refusedBody.holder.label, "worker-7");
+    assert.equal(typeof refusedBody.holder.age_ms, "number");
+
+    const rejectedGet = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-8&takeover=1`);
+    assert.equal(rejectedGet.status, 405);
+    assert.deepEqual(await rejectedGet.json(), { error: "poll takeover requires POST" });
+    const stillHeld = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-9`);
+    assert.equal((await stillHeld.json()).holder.label, "worker-7");
+
+    const takeover = new AbortController();
+    const replacement = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-8&takeover=1`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+      signal: takeover.signal,
+    }).catch((error) => error);
+    const first = await poll;
+    const replaced = await first.json();
+    assert.equal(replaced.code, "LISTENER_REPLACED");
+    assert.equal(replaced.holder.label, "worker-7");
+    takeover.abort();
+    await replacement;
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("owner-labeled listeners publish external presence instead of an idle captain turn", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const open = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    });
+    const { key } = await open.json();
+    const stream = await startEventStream(base, key, "agent-presence");
+    try {
+      assert.deepEqual(await stream.next(), { state: "waiting" });
+      const controller = new AbortController();
+      const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-7`, {
+        signal: controller.signal,
+      }).catch((error) => error);
+      assert.deepEqual(await stream.next(), { state: "listening", mode: "external-listener" });
+      controller.abort();
+      await poll;
+    } finally {
+      await stream.close();
+    }
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("bare polls have a visible agent listener identity and none is reserved", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const open = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    });
+    const { key } = await open.json();
+    const controller = new AbortController();
+    const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}`, { signal: controller.signal }).catch(
+      (error) => error,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const health = await fetch(`${base}/health`).then((response) => response.json());
+    assert.equal(health.listeners.find((listener) => listener.key === key).label, "agent-listener");
+    const conflict = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-8`);
+    assert.equal((await conflict.json()).holder.label, "agent-listener");
+    const reserved = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=none&timeoutMs=0`);
+    assert.equal(reserved.status, 400);
+    assert.equal((await reserved.json()).code, "VALIDATION_ERROR");
+    controller.abort();
+    await poll;
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a refused reply poll does not publish its reply before takeover", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  const stateFile = path.join(dir, "state.json");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const open = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    });
+    const { key } = await open.json();
+    const firstController = new AbortController();
+    const firstPoll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-7`, {
+      signal: firstController.signal,
+    }).catch((error) => error);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const refused = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-8`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ agent_reply: "must not publish" }),
+    });
+    assert.equal(refused.status, 409);
+    const stateAfterRefusal = JSON.parse(await readFile(stateFile, "utf8"));
+    assert.equal(
+      stateAfterRefusal.sessions[key].chat?.some((entry) => entry.role === "agent"),
+      false,
+    );
+
+    const takeover = await fetch(
+      `${base}/api/poll?file=${encodeURIComponent(artifact)}&owner=worker-8&takeover=1&timeoutMs=1`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ agent_reply: "published once" }),
+      },
+    );
+    assert.deepEqual(await takeover.json(), { status: "waiting" });
+    const replaced = await (await firstPoll).json();
+    assert.equal(replaced.code, "LISTENER_REPLACED");
+    const stateAfterTakeover = JSON.parse(await readFile(stateFile, "utf8"));
+    assert.deepEqual(
+      stateAfterTakeover.sessions[key].chat.filter((entry) => entry.role === "agent").map((entry) => entry.text),
+      ["published once"],
+    );
+    firstController.abort();
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("event WebSocket handshake reports waiting on a fresh session that never had a poll", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const artifact = path.join(dir, "artifact.html");
   await (await import("node:fs/promises")).writeFile(artifact, "<!doctype html><html><body></body></html>");
@@ -4697,28 +5785,16 @@ test("SSE handshake reports waiting on a fresh session that never had a poll", a
     });
     const { key } = await open.json();
 
-    const controller = new AbortController();
-    const res = await fetch(`${base}/events/${key}`, { signal: controller.signal });
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let state = null;
-    while (state === null) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const match = buffer.match(/^event: agent-presence\ndata: (.+)\n\n/m);
-      if (match) state = JSON.parse(match[1]).state;
-    }
-    controller.abort();
-    assert.equal(state, "waiting");
+    const presence = await startPresenceStream(base, key);
+    assert.equal(await presence.next(), "waiting");
+    await presence.close();
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("SSE agent-presence returns to waiting when a poll times out without feedback", async () => {
+test("event WebSocket agent-presence returns to waiting when a poll times out without feedback", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const artifact = path.join(dir, "artifact.html");
   await writeFile(artifact, "<!doctype html><html><body></body></html>");
@@ -4916,6 +5992,7 @@ test("immediate poll delivery leaves presence working and preserves the next sen
       body: JSON.stringify({ prompts: [{ prompt: "hello", tag: "message" }] }),
     });
     const immediate = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}`);
+    assert.equal(immediate.headers.get("lavish-poll-state"), null);
     assert.deepEqual(
       (await immediate.json()).prompts.map((prompt) => prompt.prompt),
       ["hello"],
@@ -4936,6 +6013,7 @@ test("immediate poll delivery leaves presence working and preserves the next sen
     assert.equal(submitted.status, 200);
 
     const nextPoll = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`);
+    assert.equal(nextPoll.headers.get("lavish-poll-state"), null);
     const nextFeedback = await nextPoll.json();
     assert.equal(nextFeedback.status, "feedback");
     assert.deepEqual(
@@ -4943,86 +6021,6 @@ test("immediate poll delivery leaves presence working and preserves the next sen
       ["follow-up"],
     );
   } finally {
-    await server.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("overlapping poll cleanup preserves working presence after one poll delivers feedback", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
-  const artifact = path.join(dir, "artifact.html");
-  const stateFile = path.join(dir, "state.json");
-  await writeFile(artifact, "<!doctype html><html><body></body></html>");
-  const server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
-  const originalTakeFeedback = SessionStore.prototype.takeFeedback;
-  let takeCount = 0;
-  /** @type {(() => void) | null} */
-  let takeCountWaiter = null;
-  let releaseSecondResponse = () => {};
-  const secondResponseReleased = new Promise((resolve) => {
-    releaseSecondResponse = () => resolve();
-  });
-  try {
-    const base = `http://127.0.0.1:${server.port}`;
-    const open = await fetch(`${base}/api/sessions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ file: artifact }),
-    });
-    const { key } = await open.json();
-
-    // Hold the second response's take until the first poll has delivered and cleaned up. This
-    // makes the overlap deterministic: the first cleanup runs while one poll is still active.
-    SessionStore.prototype.takeFeedback = async function (sessionKey) {
-      takeCount += 1;
-      takeCountWaiter?.();
-      takeCountWaiter = null;
-      if (sessionKey === key && takeCount === 4) await secondResponseReleased;
-      return originalTakeFeedback.call(this, sessionKey);
-    };
-    const waitForTakeCount = async (expected) => {
-      while (takeCount < expected) {
-        await new Promise((resolve) => {
-          takeCountWaiter = () => resolve();
-        });
-      }
-    };
-
-    const presence = await startPresenceStream(base, key);
-    try {
-      assert.equal(await presence.next(), "waiting");
-      const firstPoll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=1000`);
-      await waitForTakeCount(1);
-      assert.equal(await presence.next(), "listening");
-      const secondPoll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=1000`);
-      await waitForTakeCount(2);
-
-      const submitted = await fetch(`${base}/api/${key}/prompts`, {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: base },
-        body: JSON.stringify({ prompts: [{ prompt: "late feedback", tag: "message" }] }),
-      });
-      assert.equal(submitted.status, 200);
-
-      const delivered = await firstPoll.then((response) => response.json());
-      assert.equal(delivered.status, "feedback");
-      assert.deepEqual(
-        delivered.prompts.map((prompt) => prompt.prompt),
-        ["late feedback"],
-      );
-
-      releaseSecondResponse();
-      const stillListening = await secondPoll.then((response) => response.json());
-      assert.equal(stillListening.status, "waiting");
-
-      // The second poll's cleanup must not erase the first poll's delivered-feedback marker.
-      assert.equal(await presence.next(), "working");
-    } finally {
-      await presence.close();
-    }
-  } finally {
-    releaseSecondResponse();
-    SessionStore.prototype.takeFeedback = originalTakeFeedback;
     await server.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -5060,8 +6058,12 @@ test("a fresh poll attaching alone retires the previous round's working presence
       const next = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=1`);
       assert.deepEqual(await next.json(), { status: "waiting" });
 
-      assert.equal(await presence.next(), "listening");
-      assert.equal(await presence.next(), "waiting");
+      const afterRound = await startPresenceStream(base, key);
+      try {
+        assert.equal(await afterRound.next(), "waiting");
+      } finally {
+        await afterRound.close();
+      }
     } finally {
       await presence.close();
     }
@@ -5150,12 +6152,19 @@ test("a disconnect during immediate feedback take requeues the batch without wor
       await presence.close();
     }
 
+    // The restore re-appended nothing and took the failed take's Seen stamps off again.
+    assert.deepEqual(JSON.parse(await readFile(stateFile, "utf8")).sessions[key].chat, beforeState.chat);
+
     const next = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`);
     const feedback = await next.json();
     assert.equal(feedback.status, "feedback");
     assert.deepEqual(feedback.dom_snapshot, queued.domSnapshot);
     assert.deepEqual(feedback.prompts, before);
-    assert.deepEqual(JSON.parse(await readFile(stateFile, "utf8")).sessions[key].chat, beforeState.chat);
+    // This delivery reached the agent, so it is the one that counts as Seen.
+    assert.deepEqual(
+      JSON.parse(await readFile(stateFile, "utf8")).sessions[key].chat.map((entry) => entry.delivered_seq),
+      [2, 2],
+    );
   } finally {
     SessionStore.prototype.takeFeedback = originalTakeFeedback;
     await server.close();
@@ -5242,9 +6251,11 @@ test("a disconnect during event-driven feedback take requeues the batch without 
       await takePending;
       socket.on("error", () => {});
       socket.destroy();
-      assert.equal(await presence.next(), "waiting");
+      // Listener ownership is reserved before the first store read, so cleanup can finish only
+      // once the delayed take is released.
       releaseTake();
       await restorePending;
+      assert.equal(await presence.next(), "waiting");
 
       const afterRestorePresence = await startPresenceStream(base, key);
       try {
@@ -5252,140 +6263,22 @@ test("a disconnect during event-driven feedback take requeues the batch without 
       } finally {
         await afterRestorePresence.close();
       }
+      // The restore re-appended nothing and took the failed take's Seen stamps off again.
+      assert.deepEqual(JSON.parse(await readFile(stateFile, "utf8")).sessions[key].chat, beforeState.chat);
       const next = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`);
       const feedback = await next.json();
       assert.equal(feedback.status, "feedback");
       assert.equal(feedback.dom_snapshot, queued.domSnapshot);
       assert.deepEqual(feedback.prompts, [queued.prompts[0]]);
-      assert.deepEqual(JSON.parse(await readFile(stateFile, "utf8")).sessions[key].chat, beforeState.chat);
-    } finally {
-      await presence.close();
-    }
-  } finally {
-    SessionStore.prototype.takeFeedback = originalTakeFeedback;
-    SessionStore.prototype.queuePrompts = originalQueuePrompts;
-    await server.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("a restored batch wakes a poll that started listening during the restore", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
-  const artifact = path.join(dir, "artifact.html");
-  const stateFile = path.join(dir, "state.json");
-  await writeFile(artifact, "<!doctype html><html><body></body></html>");
-  const server = await serve({ port: 0, stateFile, version: "9.9.9-test" });
-  const originalTakeFeedback = SessionStore.prototype.takeFeedback;
-  const originalQueuePrompts = SessionStore.prototype.queuePrompts;
-  const secondPoll = new AbortController();
-  try {
-    const base = `http://127.0.0.1:${server.port}`;
-    const open = await fetch(`${base}/api/sessions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ file: artifact }),
-    });
-    const { key } = await open.json();
-
-    /** @type {() => void} */
-    let releaseTake = () => {};
-    const takeReleased = new Promise((resolve) => {
-      releaseTake = () => resolve();
-    });
-    let takeStarted;
-    const takePending = new Promise((resolve) => {
-      takeStarted = resolve;
-    });
-    let takeCount = 0;
-    SessionStore.prototype.takeFeedback = async function (sessionKey) {
-      takeCount += 1;
-      if (takeCount === 2 && sessionKey === key) {
-        takeStarted();
-        await takeReleased;
-      }
-      return originalTakeFeedback.call(this, sessionKey);
-    };
-
-    /** @type {() => void} */
-    let releaseRestore = () => {};
-    const restoreReleased = new Promise((resolve) => {
-      releaseRestore = () => resolve();
-    });
-    let restoreStarted;
-    const restorePending = new Promise((resolve) => {
-      restoreStarted = resolve;
-    });
-    let restoreCompleted;
-    const restoreDone = new Promise((resolve) => {
-      restoreCompleted = resolve;
-    });
-    SessionStore.prototype.queuePrompts = async function (sessionKey, payload, options) {
-      if (sessionKey === key && options?.restore) {
-        restoreStarted();
-        await restoreReleased;
-        const restored = await originalQueuePrompts.call(this, sessionKey, payload, options);
-        restoreCompleted();
-        return restored;
-      }
-      return originalQueuePrompts.call(this, sessionKey, payload, options);
-    };
-
-    const presence = await startPresenceStream(base, key);
-    try {
-      assert.equal(await presence.next(), "waiting");
-      const socket = await new Promise((resolve, reject) => {
-        const client = netConnect(server.port, "127.0.0.1", () => {
-          client.write(
-            `GET /api/poll?file=${encodeURIComponent(artifact)} HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\n\r\n`,
-            () => resolve(client),
-          );
-        });
-        client.on("error", reject);
-      });
-      assert.equal(await presence.next(), "listening");
-
-      const submitted = await fetch(`${base}/api/${key}/prompts`, {
-        method: "POST",
-        headers: { "content-type": "application/json", origin: base },
-        body: JSON.stringify({
-          domSnapshot: 'uid=1 body "review"',
-          prompts: [{ prompt: "Looks good", tag: "message" }],
-        }),
-      });
-      assert.equal(submitted.status, 200);
-
-      await takePending;
-      socket.on("error", () => {});
-      socket.destroy();
-      assert.equal(await presence.next(), "waiting");
-      releaseTake();
-      // The first poll's take has now cleared the batch and its restore is held open, which is
-      // exactly the window a second poll can enter and find nothing waiting for it.
-      await restorePending;
-
-      const second = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}`, { signal: secondPoll.signal });
-      assert.equal(await presence.next(), "listening");
-
-      releaseRestore();
-      await restoreDone;
-
-      const feedback = await Promise.race([
-        second.then((response) => response.json()),
-        new Promise((resolve) => {
-          setTimeout(() => resolve({ status: "never-woken" }), 2000).unref?.();
-        }),
-      ]);
-      assert.equal(feedback.status, "feedback");
-      assert.equal(feedback.dom_snapshot, 'uid=1 body "review"');
+      // This delivery reached the agent, so it is the one that counts as Seen.
       assert.deepEqual(
-        feedback.prompts.map((prompt) => prompt.prompt),
-        ["Looks good"],
+        JSON.parse(await readFile(stateFile, "utf8")).sessions[key].chat.map((entry) => entry.delivered_seq),
+        [2],
       );
     } finally {
       await presence.close();
     }
   } finally {
-    secondPoll.abort();
     SessionStore.prototype.takeFeedback = originalTakeFeedback;
     SessionStore.prototype.queuePrompts = originalQueuePrompts;
     await server.close();
@@ -5606,57 +6499,6 @@ test("SSE sends an immediate ended snapshot to a connection that attaches after 
       await stream.close();
     }
   } finally {
-    await server.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("SSE disconnect during the initial session read releases the connection", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
-  const artifact = path.join(dir, "artifact.html");
-  await writeFile(artifact, "<!doctype html><html><body></body></html>");
-  const server = await serve({
-    port: 0,
-    stateFile: path.join(dir, "state.json"),
-    version: "9.9.9-test",
-    idleTimeoutMs: 100,
-  });
-  const originalFindByKey = SessionStore.prototype.findByKey;
-  try {
-    const base = `http://127.0.0.1:${server.port}`;
-    const open = await fetch(`${base}/api/sessions`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ file: artifact }),
-    });
-    const { key } = await open.json();
-    const { promise: findReleased, resolve: releaseFind } = Promise.withResolvers();
-    const { promise: findPending, resolve: findStarted } = Promise.withResolvers();
-    SessionStore.prototype.findByKey = async function (sessionKey) {
-      if (sessionKey === key) {
-        findStarted();
-        await findReleased;
-      }
-      return originalFindByKey.call(this, sessionKey);
-    };
-
-    const socket = await new Promise((resolve, reject) => {
-      const client = netConnect(server.port, "127.0.0.1", () => {
-        client.write(`GET /events/${key} HTTP/1.1\r\nHost: 127.0.0.1:${server.port}\r\n\r\n`, () => resolve(client));
-      });
-      client.on("error", reject);
-    });
-    await findPending;
-    socket.on("error", () => {});
-    socket.destroy();
-    releaseFind();
-
-    await Promise.race([
-      server.done,
-      new Promise((_, reject) => setTimeout(() => reject(new Error("server retained disconnected SSE client")), 1000)),
-    ]);
-  } finally {
-    SessionStore.prototype.findByKey = originalFindByKey;
     await server.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -6200,6 +7042,31 @@ test("extractArtifactHead pulls a data-URI favicon and title from the artifact h
   assert.equal(title, "Weekly Board");
 });
 
+test("extractArtifactHead ignores a <title> mentioned inside an HTML comment", () => {
+  const artifact = `<!doctype html><html><head>
+    <!-- Run title (appears in <title> and the header meta) -->
+    <title>Real Board</title>
+    </head><body></body></html>`;
+  assert.equal(extractArtifactHead(artifact).title, "Real Board");
+
+  const multiline = `<head><!--
+    <title>Draft</title>
+    -->
+    <title>Final</title></head>`;
+  assert.equal(extractArtifactHead(multiline).title, "Final");
+
+  assert.equal(extractArtifactHead("<head><!-- <title>Only in a comment</title> --></head>").title, "");
+});
+
+test("extractArtifactHead keeps the title when a '<!--' is not a comment", () => {
+  // Browsers read script and style contents as raw text, so a "<!--" there opens no comment.
+  assert.equal(
+    extractArtifactHead('<head><script>const marker = "<!--";</script><title>Board</title></head>').title,
+    "Board",
+  );
+  assert.equal(extractArtifactHead("<head><style>/* <!-- */</style><title>Board</title></head>").title, "Board");
+});
+
 test("extractArtifactHead handles shortcut icon and absolute hrefs", () => {
   const artifact = `<head><link rel="shortcut icon" href="https://example.com/fav.ico"></head>`;
   const { faviconTag } = extractArtifactHead(artifact);
@@ -6252,4 +7119,228 @@ test("extractArtifactHead reads the real href, not one hidden in another attribu
     '<head><link rel="icon" title="see href=data:image/png,decoy" href="https://cdn.example.com/logo.png"></head>',
   );
   assert.equal(inValue.faviconTag, '<link rel="icon" href="https://cdn.example.com/logo.png">');
+});
+
+// The transcript is server-owned display state: the prompts route answers with it and syncs it
+// live the moment a batch is accepted, so every tab shows what was sent at send time rather than
+// when a poll happens to take the batch - and the anchor names the element in the annotation
+// card's own words.
+test("the prompts route returns the transcript and syncs it live at send time", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, '<!doctype html><html><body><h2 id="phase-1">Phase 1</h2></body></html>');
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    const stream = await startEventStream(base, opened.key, "chat-sync");
+    assert.deepEqual(await stream.next(), { chat: [], ack_ids: [], chat_revision: 0 });
+
+    const response = await fetch(`${base}/api/${opened.key}/prompts`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        prompts: [
+          {
+            uid: "1",
+            prompt: "Rename this",
+            selector: "h2#phase-1",
+            tag: "h2",
+            text: "Phase 1: Inventory",
+            prompt_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+          },
+        ],
+      }),
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.status, "queued");
+    const expected = [
+      {
+        role: "user",
+        kind: "annotation",
+        text: "Rename this",
+        prompt_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        anchor: { kind: "element", label: "<h2>", excerpt: "Phase 1: Inventory", selector: "h2#phase-1" },
+      },
+    ];
+    const withoutTimestamps = (chat) => chat.map(({ at: _at, ...entry }) => entry);
+    assert.deepEqual(withoutTimestamps(body.chat), expected);
+    // Nothing polled: the sync is driven by the accept, not by delivery.
+    assert.deepEqual(withoutTimestamps((await stream.next()).chat), expected);
+    await stream.close();
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("retrying an acknowledged prompt does not wake an unrelated poll", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    const accepted = {
+      uid: "",
+      prompt: "Already accepted",
+      selector: "",
+      tag: "message",
+      text: "Freeform message",
+      prompt_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    };
+    const post = (prompt) =>
+      fetch(`${base}/api/${opened.key}/prompts`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify({ prompts: [prompt] }),
+      });
+
+    assert.equal((await post(accepted)).status, 200);
+    assert.equal(
+      (await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`).then((res) => res.json()))
+        .status,
+      "feedback",
+    );
+
+    const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=1000`).then((res) =>
+      res.json(),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((await post(accepted)).status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(
+      (
+        await post({
+          ...accepted,
+          prompt: "Fresh feedback",
+          prompt_id: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        })
+      ).status,
+      200,
+    );
+
+    const delivered = await poll;
+    assert.equal(delivered.status, "feedback");
+    assert.equal(delivered.prompts.length, 1);
+    assert.equal(delivered.prompts[0].prompt, "Fresh feedback");
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the live transcript carries rendered html for agent replies and never for user text", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const opened = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    }).then((response) => response.json());
+    await fetch(`${base}/api/${opened.key}/agent-reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "Done.\n\n- one\n- two" }),
+    });
+    await fetch(`${base}/api/${opened.key}/prompts`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: base },
+      body: JSON.stringify({
+        prompts: [{ uid: "", prompt: "<b>keep</b>", selector: "", tag: "message", text: "Freeform message" }],
+      }),
+    });
+
+    const stream = await startEventStream(base, opened.key, "chat-sync");
+    const { chat } = await stream.next();
+    await stream.close();
+    assert.deepEqual(
+      chat.map(({ at: _at, ...entry }) => entry),
+      [
+        { role: "agent", text: "Done.\n\n- one\n- two", html: "<p>Done.</p><ul><li>one</li><li>two</li></ul>" },
+        { role: "user", kind: "message", text: "<b>keep</b>" },
+      ],
+    );
+
+    // The page bootstraps the same transcript, so a reload renders structure without a live event.
+    const page = await fetch(`${base}/session/${opened.key}`).then((response) => response.text());
+    assert.match(page, /"html":"\\u003cp\\u003eDone\.\\u003c\/p\\u003e\\u003cul\\u003e/);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("chat-sync stamps a note seen when a poll takes it, working when the artifact changes, and done on reply", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body><h1>Hello</h1></body></html>");
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const base = `http://127.0.0.1:${server.port}`;
+    const open = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ file: artifact }),
+    });
+    const { key } = await open.json();
+    const stream = await startEventStream(base, key, "chat-sync");
+    try {
+      assert.deepEqual((await stream.next()).chat, [], "the connect snapshot carries the empty transcript");
+
+      const submitted = await fetch(`${base}/api/${key}/prompts`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify({ prompts: [{ prompt: "Make it blue", tag: "message", selector: "body", text: "" }] }),
+      });
+      assert.equal(submitted.status, 200);
+      const sent = await stream.next();
+      assert.equal(sent.chat.length, 1);
+      assert.equal("delivered_at" in sent.chat[0], false, "a send is not a delivery");
+
+      const poll = await fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=0`);
+      const feedback = await poll.json();
+      assert.equal(feedback.status, "feedback");
+      assert.equal("delivery_seq" in feedback, false, "the poll response carries no stamp bookkeeping");
+      const seen = await stream.next();
+      assert.ok(seen.chat[0].delivered_at, "the take stamps the note seen");
+      assert.equal("working_at" in seen.chat[0], false);
+      assert.ok(seen.chat_revision > sent.chat_revision);
+
+      await writeFile(artifact, "<!doctype html><html><body><h1 style='color:blue'>Hello</h1></body></html>");
+      const working = await stream.next();
+      assert.ok(working.chat[0].working_at, "an artifact change after delivery stamps working");
+      assert.equal("done_at" in working.chat[0], false);
+
+      const replied = await fetch(`${base}/api/${key}/agent-reply`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "It is blue now." }),
+      });
+      assert.equal(replied.status, 200);
+      const done = await stream.next();
+      assert.ok(done.chat[0].done_at, "the reply stamps the note done");
+      assert.equal(done.chat[1].role, "agent");
+      assert.equal(done.chat[0].done_at, done.chat[1].at);
+    } finally {
+      await stream.close();
+    }
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
