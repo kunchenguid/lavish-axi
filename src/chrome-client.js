@@ -48,6 +48,78 @@ const CHAT_ATTACHMENT_LABELS = (() => {
   return labels.slice(0, -1).join(", ") + (labels.length > 2 ? ", or " : " or ") + labels[labels.length - 1];
 })();
 
+// A paired rising chime stays distinct from terminal completion bells. Autoplay rules require a
+// user gesture to create the context; without audio, the visual reply notification still shows.
+const AGENT_REPLY_TONE = Object.freeze([
+  { frequency: 659.25, start: 0, duration: 0.09 },
+  { frequency: 880, start: 0.12, duration: 0.14 },
+]);
+let replyAudioContext = null;
+let replyAudioResume = null;
+
+function resumeAgentReplyTone() {
+  try {
+    const resumed = replyAudioContext?.resume?.();
+    if (resumed && typeof resumed.then === "function") {
+      replyAudioResume = Promise.resolve(resumed);
+      replyAudioResume.catch(() => {});
+    }
+  } catch {
+    // Audio is an enhancement. A browser may still reject a gesture it does not trust.
+  }
+}
+
+function prepareAgentReplyTone() {
+  if (replyAudioContext) {
+    if (replyAudioContext.state !== "running") resumeAgentReplyTone();
+    return;
+  }
+  const AudioContext = window.AudioContext || /** @type {any} */ (window).webkitAudioContext;
+  if (typeof AudioContext !== "function") return;
+  try {
+    replyAudioContext = new AudioContext();
+    resumeAgentReplyTone();
+  } catch {
+    // Audio is an enhancement. A browser may still reject a gesture it does not trust.
+  }
+}
+
+function playAgentReplyTone() {
+  const context = replyAudioContext;
+  if (!context || document.hasFocus()) return;
+  if (context.state !== "running") {
+    // The browser may suspend or interrupt an unlocked context after the gesture's resume()
+    // settled, so retry here instead of only awaiting that earlier promise.
+    resumeAgentReplyTone();
+    replyAudioResume
+      ?.then(() => {
+        if (replyAudioContext === context && context.state === "running" && !document.hasFocus()) {
+          playAgentReplyTone();
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+  try {
+    const now = context.currentTime;
+    for (const tone of AGENT_REPLY_TONE) {
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.setValueAtTime(tone.frequency, now + tone.start);
+      gain.gain.setValueAtTime(0.0001, now + tone.start);
+      gain.gain.exponentialRampToValueAtTime(0.13, now + tone.start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + tone.start + tone.duration);
+      oscillator.connect(gain);
+      gain.connect(context.destination);
+      oscillator.start(now + tone.start);
+      oscillator.stop(now + tone.start + tone.duration);
+    }
+  } catch {
+    // A closed context or an audio-device failure must never break the review loop.
+  }
+}
+
 // The chrome is the only path from the sandboxed (opaque-origin) artifact iframe to
 // the loopback server, so it is the sole place a same-origin confused-deputy can be
 // mediated: the frame's postMessage source check proves a message came from the
@@ -4775,6 +4847,9 @@ document.addEventListener("keydown", (event) => {
     }
   }
 });
+// Gestures in the chrome document unlock the reply chime; those inside the artifact iframe never reach it.
+document.addEventListener("pointerdown", prepareAgentReplyTone, { capture: true, passive: true });
+document.addEventListener("keydown", prepareAgentReplyTone, { capture: true });
 // Capture phase so the mode hotkey fires no matter where focus is in the chrome - including
 // mid-keystroke in chatInput or an annotation-card textarea - without disturbing normal typing.
 document.addEventListener(
@@ -4859,8 +4934,11 @@ events.set("agent-reply", (data) => {
     text: String(data.text || ""),
     ...(data.at ? { at: String(data.at) } : {}),
   };
-  if (addChat(entry)) displayedChat.push(entry);
+  const rendered = addChat(entry);
+  if (rendered) displayedChat.push(entry);
   noteAgentReply(entry.text);
+  // Only a reply that actually reached the transcript is worth a chime.
+  if (rendered) playAgentReplyTone();
 });
 events.set("chat-sync", (data) => {
   rememberChatAckIds(data.ack_ids);
