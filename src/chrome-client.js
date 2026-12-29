@@ -74,7 +74,7 @@ function resumeAgentReplyTone() {
 
 function prepareAgentReplyTone() {
   if (replyAudioContext) {
-    if (replyAudioContext.state === "suspended") resumeAgentReplyTone();
+    if (replyAudioContext.state !== "running") resumeAgentReplyTone();
     return;
   }
   const AudioContext = window.AudioContext || /** @type {any} */ (window).webkitAudioContext;
@@ -90,7 +90,7 @@ function prepareAgentReplyTone() {
 function playAgentReplyTone() {
   const context = replyAudioContext;
   if (!context || document.hasFocus()) return;
-  if (context.state === "suspended") {
+  if (context.state !== "running") {
     // A prior gesture may have already resumed the context while the browser still reports it as
     // suspended, or the browser may have auto-suspended an idle context since that gesture. Once a
     // context has been unlocked by a real gesture, browsers permit resuming it again without a new
@@ -98,7 +98,7 @@ function playAgentReplyTone() {
     resumeAgentReplyTone();
     replyAudioResume
       ?.then(() => {
-        if (replyAudioContext === context && context.state !== "suspended" && !document.hasFocus()) {
+        if (replyAudioContext === context && context.state === "running" && !document.hasFocus()) {
           playAgentReplyTone();
         }
       })

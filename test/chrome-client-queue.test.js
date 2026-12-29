@@ -7542,6 +7542,66 @@ test("an agent reply retries resume() when audio auto-suspends with no further g
   assert.equal(calls.filter((call) => call === "start").length, 2, "the chime still plays once resume completes");
 });
 
+test("an interrupted audio context schedules no chime until it is running again", async () => {
+  let starts = 0;
+  let resumes = 0;
+  let resumedState = "running";
+  /** @type {{ state: string } | null} */
+  let context = null;
+  class FakeAudioContext {
+    constructor() {
+      this.currentTime = 10;
+      this.destination = {};
+      this.state = "running";
+      context = this;
+    }
+
+    resume() {
+      resumes += 1;
+      this.state = resumedState;
+      return Promise.resolve();
+    }
+
+    createOscillator() {
+      return {
+        frequency: { setValueAtTime() {} },
+        connect() {},
+        start() {
+          starts += 1;
+        },
+        stop() {},
+      };
+    }
+
+    createGain() {
+      return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} };
+    }
+  }
+
+  const chrome = await createChromeHarness({ audioContext: FakeAudioContext });
+  chrome.dispatchDocumentEvent("pointerdown");
+  await flushPromises();
+  assert.ok(context, "the gesture creates an audio context");
+
+  context.state = "interrupted";
+  resumedState = "interrupted";
+  resumes = 0;
+  chrome.dispatchDocumentEvent("pointerdown");
+  await flushPromises();
+  assert.equal(resumes, 1, "a later gesture retries an interrupted context");
+
+  chrome.setFocused(false);
+  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "Still interrupted" }) });
+  await flushPromises();
+  assert.equal(resumes, 2, "the reply retries an interrupted context");
+  assert.equal(starts, 0, "nothing is scheduled against a clock that is not running");
+
+  resumedState = "running";
+  chrome.eventSource().listeners.get("agent-reply")({ data: JSON.stringify({ text: "Audio is back" }) });
+  await flushPromises();
+  assert.equal(starts, 2, "only the reply that found running audio chimes");
+});
+
 test("an agent reply that renders no transcript bubble does not chime", async () => {
   let starts = 0;
   class FakeAudioContext {
