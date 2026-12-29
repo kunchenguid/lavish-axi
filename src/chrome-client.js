@@ -48,11 +48,8 @@ const CHAT_ATTACHMENT_LABELS = (() => {
   return labels.slice(0, -1).join(", ") + (labels.length > 2 ? ", or " : " or ") + labels[labels.length - 1];
 })();
 
-// An agent reply is worth noticing only after the person has left this exact browser window.
-// This is deliberately a short, paired rising chime rather than a terminal bell, so it remains
-// recognizable next to Pi or WezTerm's completion sound. Audio is only initialized or resumed
-// from a user gesture to honor browser autoplay rules; unsupported or muted browsers simply keep
-// the visual reply notification.
+// A paired rising chime stays distinct from terminal completion bells. Autoplay rules require a
+// user gesture to create the context; without audio, the visual reply notification still shows.
 const AGENT_REPLY_TONE = Object.freeze([
   { frequency: 659.25, start: 0, duration: 0.09 },
   { frequency: 880, start: 0.12, duration: 0.14 },
@@ -91,10 +88,8 @@ function playAgentReplyTone() {
   const context = replyAudioContext;
   if (!context || document.hasFocus()) return;
   if (context.state !== "running") {
-    // A prior gesture may have already resumed the context while the browser still reports it as
-    // suspended, or the browser may have auto-suspended an idle context since that gesture. Once a
-    // context has been unlocked by a real gesture, browsers permit resuming it again without a new
-    // one, so retry resume() here too rather than only awaiting the earlier gesture's promise.
+    // The browser may suspend or interrupt an unlocked context after the gesture's resume()
+    // settled, so retry here instead of only awaiting that earlier promise.
     resumeAgentReplyTone();
     replyAudioResume
       ?.then(() => {
@@ -4852,7 +4847,7 @@ document.addEventListener("keydown", (event) => {
     }
   }
 });
-// Any real gesture unlocks the reply chime's AudioContext under browser autoplay rules.
+// Gestures in the chrome document unlock the reply chime; those inside the artifact iframe never reach it.
 document.addEventListener("pointerdown", prepareAgentReplyTone, { capture: true, passive: true });
 document.addEventListener("keydown", prepareAgentReplyTone, { capture: true });
 // Capture phase so the mode hotkey fires no matter where focus is in the chrome - including
