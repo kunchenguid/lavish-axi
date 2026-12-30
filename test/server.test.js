@@ -36,6 +36,7 @@ import {
   serve,
 } from "../src/server.js";
 import { canonicalFile, sessionKey, SessionStore } from "../src/session-store.js";
+import { TAILSCALE_COMMAND_FAILED } from "../src/tailscale.js";
 
 async function chromeClientSource() {
   return readFile(new URL("../src/chrome-client.js", import.meta.url), "utf8");
@@ -1440,6 +1441,216 @@ test("network reconciliation coalesces concurrent checks and briefly caches the 
   }
 });
 
+test("an inconclusive Tailscale check preserves the live identity until a real change", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-probe-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const running = { ipv4: "127.0.0.1", magicDnsName: "review.tailnet.ts.net" };
+  let detected = running;
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    idleTimeoutMs: null,
+  });
+  t.after(() => server.close());
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const reconcile = async () => {
+    t.mock.timers.tick(1001);
+    return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((response) => response.json());
+  };
+  detected = undefined;
+  assert.equal((await reconcile()).network_stale, undefined);
+  assert.equal((await reconcile()).network_stale, undefined);
+  detected = running;
+  assert.equal((await reconcile()).network_stale, undefined);
+  detected = { ...running, magicDnsName: "renamed.tailnet.ts.net" };
+  assert.equal((await reconcile()).network_stale, true);
+  detected = { ...running, ipv4: "100.64.12.34" };
+  assert.equal((await reconcile()).network_stale, true);
+  detected = null;
+  assert.equal((await reconcile()).network_stale, true);
+});
+
+test("an unknown startup probe adopts the first known Tailscale binding without replacing the server", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-startup-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ipv4 = availableConcreteIpv4() || "127.0.0.1";
+  const magicDnsName = "recovered.tailnet.ts.net";
+  let detected;
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    idleTimeoutMs: null,
+  });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.port}`;
+  const before = await fetch(base + "/health").then((response) => response.json());
+  assert.deepEqual(before.hosts, ["127.0.0.1"]);
+  detected = { ipv4, magicDnsName };
+  const health = await fetch(base + "/health?reconcile_network=1").then((response) => response.json());
+  assert.equal(health.network_stale, undefined);
+  assert.equal(health.process_id, before.process_id);
+  assert.ok(health.hosts.includes(ipv4));
+  assert.ok(health.requested_hosts.includes(ipv4));
+  assert.equal((await rawRequest(server.port, "/health", { host: magicDnsName })).status, 200);
+  const file = path.join(dir, "review.html");
+  await writeFile(file, "<h1>Review</h1>");
+  const opened = await rawRequest(server.port, "/api/sessions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ file }),
+  });
+  assert.equal(new URL(JSON.parse(opened.body).url).hostname, magicDnsName);
+
+  // Recovery establishes the baseline. A later confirmed stop must still replace it.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 1001 });
+  detected = null;
+  const stopped = await fetch(base + "/health?reconcile_network=1").then((response) => response.json());
+  assert.equal(stopped.network_stale, true);
+});
+
+test("a late Tailscale bind failure stays pending and does not advertise an unreachable link", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-late-bind-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const network = { ipv4: "192.0.2.1", magicDnsName: "unreachable.tailnet.ts.net" };
+  let detected;
+  /** @type {string[]} */
+  const logged = [];
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    idleTimeoutMs: null,
+    bindRecoveryDelaysMs: [],
+    debug: false,
+    log: (line) => logged.push(line),
+  });
+  t.after(() => server.close());
+  detected = network;
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const reconcile = async () => {
+    t.mock.timers.tick(1001);
+    return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((r) => r.json());
+  };
+  const health = await reconcile();
+  assert.equal(health.network_stale, undefined);
+  assert.ok(health.requested_hosts.includes(network.ipv4));
+  assert.deepEqual(health.hosts, ["127.0.0.1"]);
+  assert.match(health.network_warning, /Tailscale binding failed.*no phone access/);
+  assert.equal((await rawRequest(server.port, "/health", { host: network.magicDnsName })).status, 403);
+
+  // server.log must explain the missing phone access once, at the first failure, in the startup
+  // warning format, and stay quiet while the bind is retried.
+  const bindWarnings = () => logged.filter((line) => line.includes(network.ipv4));
+  assert.equal(bindWarnings().length, 1);
+  assert.equal(bindWarnings()[0], `[lavish] WARNING: ${health.network_warning}`);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const retried = await reconcile();
+    assert.deepEqual(retried.hosts, ["127.0.0.1"]);
+    assert.match(retried.network_warning, /Tailscale binding failed.*no phone access/);
+  }
+  assert.equal(bindWarnings().length, 1);
+});
+
+test("a failed Tailscale command restarts only when the bound address left this machine", async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-failed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const running = { ipv4: "127.0.0.1", magicDnsName: "review.tailnet.ts.net" };
+  const withoutAddress = ["192.0.2.7", "::1"];
+  /** @type {any} */
+  let detected = running;
+  let localAddresses = () => ["127.0.0.1", ...withoutAddress];
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_STATE_DIR: dir },
+    detectTailscale: async () => detected,
+    localAddresses: () => localAddresses(),
+    idleTimeoutMs: null,
+  });
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.port}`;
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body></body></html>");
+  const { key } = await fetch(`${base}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ file: artifact }),
+  }).then((response) => response.json());
+  const load = await beginArtifactLoad(base, key);
+  const poll = fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=5000`).then((res) => res.json());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const reconcile = async () => {
+    t.mock.timers.tick(1001);
+    return fetch(`${base}/health?reconcile_network=1`).then((response) => response.json());
+  };
+  const { process_id: processId } = await reconcile();
+
+  detected = TAILSCALE_COMMAND_FAILED;
+  assert.equal((await reconcile()).network_stale, undefined);
+  localAddresses = () => [];
+  assert.equal((await reconcile()).network_stale, undefined);
+  localAddresses = () => {
+    throw new Error("interface listing unavailable");
+  };
+  assert.equal((await reconcile()).network_stale, undefined);
+
+  // A timeout stays inconclusive even though the address lookup would report it gone.
+  localAddresses = () => withoutAddress;
+  detected = undefined;
+  const timedOut = await reconcile();
+  assert.equal(timedOut.network_stale, undefined);
+  assert.equal(timedOut.process_id, processId);
+  await fetch(`${base}/api/${key}/artifact-failures`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      ...artifactMutation(load),
+      failures: [{ kind: "artifact-asset-unavailable", detail: "<img> could not load /artifact/x/logo.png" }],
+    }),
+  });
+  assert.equal((await poll).status, "feedback");
+
+  detected = TAILSCALE_COMMAND_FAILED;
+  assert.equal((await reconcile()).network_stale, true);
+});
+
+test("a failed Tailscale command never restarts a server without a bound automatic address", async (t) => {
+  const withoutAddress = ["192.0.2.7", "::1"];
+  const reconcileAfterFailure = async (options, startup) => {
+    const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-unbound-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    /** @type {any} */
+    let detected = startup;
+    const server = await serve({
+      port: 0,
+      stateFile: path.join(dir, "state.json"),
+      env: { LAVISH_AXI_STATE_DIR: dir },
+      detectTailscale: async () => detected,
+      localAddresses: () => withoutAddress,
+      idleTimeoutMs: null,
+      bindRecoveryDelaysMs: [],
+      ...options,
+    });
+    t.after(() => server.close());
+    detected = TAILSCALE_COMMAND_FAILED;
+    return fetch(`http://127.0.0.1:${server.port}/health?reconcile_network=1`).then((response) => response.json());
+  };
+  const unbindable = { ipv4: "192.0.2.1", magicDnsName: "unreachable.tailnet.ts.net" };
+  const pending = await reconcileAfterFailure({}, unbindable);
+  assert.deepEqual(pending.hosts, ["127.0.0.1"]);
+  assert.equal(pending.network_stale, undefined);
+  assert.equal((await reconcileAfterFailure({}, TAILSCALE_COMMAND_FAILED)).network_stale, undefined);
+  assert.equal((await reconcileAfterFailure({}, null)).network_stale, undefined);
+  assert.equal((await reconcileAfterFailure({ hosts: ["127.0.0.1"] }, unbindable)).network_stale, undefined);
+});
+
 test("reconciliation distinguishes incomplete Tailscale from down state", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-tailscale-incomplete-"));
   /** @type {any} */
@@ -1626,6 +1837,117 @@ test("session URLs use the configured linkHost while binding to loopback", async
     const body = await res.json();
 
     assert.match(body.url, new RegExp(`^http://host\\.example:${server.port}/session/`));
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAVISH_AXI_PUBLIC_URL overrides link-host and MagicDNS at both link-building sites", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-public-url-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body>review</body></html>");
+  try {
+    for (const tailscale of [null, { ipv4: "127.0.0.1", magicDnsName: "review.example.ts.net" }]) {
+      const server = await serve({
+        port: 0,
+        stateFile: path.join(dir, "state.json"),
+        env: { LAVISH_AXI_PUBLIC_URL: "https://lavish.example.test:8443", LAVISH_AXI_LINK_HOST: "link.example.test" },
+        detectTailscale: async () => tailscale,
+        idleTimeoutMs: null,
+      });
+      try {
+        assert.deepEqual(
+          server.addresses.map(({ address }) => address),
+          ["127.0.0.1"],
+        );
+        const opened = await rawRequest(server.port, "/api/sessions", {
+          method: "POST",
+          body: JSON.stringify({ file: artifact, noGate: true }),
+        });
+        assert.equal(opened.status, 200);
+        const { key, url } = JSON.parse(opened.body);
+        assert.equal(url, `https://lavish.example.test:8443/session/${key}?no-gate=1`);
+        const stored = await new SessionStore(path.join(dir, "state.json")).findByKey(key);
+        assert.equal(stored.url, `https://lavish.example.test:8443/session/${key}`);
+        const missing = await rawRequest(server.port, "/session/missing", { headers: { accept: "text/html" } });
+        assert.equal(missing.status, 404);
+        assert.ok(missing.body.includes('href="https://lavish.example.test:8443/"'));
+        const denied = await rawRequest(server.port, `/session/${key}`, {
+          host: "evil.example.test",
+          headers: { accept: "text/html" },
+        });
+        assert.equal(denied.status, 403);
+        assert.ok(denied.body.includes(`href="https://lavish.example.test:8443/session/${key}"`));
+      } finally {
+        await server.close();
+      }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an invalid LAVISH_AXI_PUBLIC_URL fails before binding", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-public-url-"));
+  try {
+    await assert.rejects(async () => {
+      const server = await serve({
+        port: 0,
+        stateFile: path.join(dir, "state.json"),
+        env: { LAVISH_AXI_HOST: "127.0.0.1", LAVISH_AXI_PUBLIC_URL: "https://lavish.example.test/sub" },
+      });
+      await server.close();
+    }, /LAVISH_AXI_PUBLIC_URL must be an http\(s\) origin/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAVISH_AXI_PUBLIC_URL auto-allows its host without weakening the same-origin guard", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-public-url-"));
+  const artifact = path.join(dir, "artifact.html");
+  await writeFile(artifact, "<!doctype html><html><body>review</body></html>");
+  const server = await serve({
+    port: 0,
+    stateFile: path.join(dir, "state.json"),
+    env: { LAVISH_AXI_HOST: "127.0.0.1", LAVISH_AXI_PUBLIC_URL: "https://lavish.example.test:8443" },
+    idleTimeoutMs: null,
+  });
+  try {
+    const opened = await rawRequest(server.port, "/api/sessions", {
+      method: "POST",
+      body: JSON.stringify({ file: artifact }),
+    });
+    const { key } = JSON.parse(opened.body);
+    assert.equal((await rawRequest(server.port, `/session/${key}`, { host: "lavish.example.test:8443" })).status, 200);
+    assert.equal((await rawRequest(server.port, "/health", { host: "evil.example.test" })).status, 403);
+    const headers = { origin: "https://lavish.example.test:8443" };
+    const body = JSON.stringify({ prompts: [{ prompt: "proxy feedback", tag: "message" }] });
+    assert.equal(
+      (
+        await rawRequest(server.port, `/api/${key}/prompts`, {
+          method: "POST",
+          host: "lavish.example.test:8443",
+          headers,
+          body,
+        })
+      ).status,
+      403,
+    );
+    headers["x-forwarded-host"] = "lavish.example.test:8443";
+    headers["x-forwarded-proto"] = "https";
+    assert.equal((await rawRequest(server.port, `/api/${key}/prompts`, { method: "POST", headers, body })).status, 200);
+    assert.equal(
+      (
+        await rawRequest(server.port, `/api/${key}/prompts`, {
+          method: "POST",
+          headers: { ...headers, origin: "https://evil.example.test" },
+          body,
+        })
+      ).status,
+      403,
+    );
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
@@ -2008,6 +2330,107 @@ test("the session chrome page refuses to be framed", async () => {
     assert.equal(framed.headers.get("x-frame-options"), null);
   } finally {
     await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// #383: an operator behind a reverse proxy can name the public hostnames whose
+// chrome responses drop the framing headers so the proxy owns framing policy.
+// Direct listeners must keep refusing to be framed (the #389 review gap).
+test("LAVISH_AXI_ALLOW_FRAMING suppresses chrome framing headers only for listed proxied hosts", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  try {
+    const artifact = path.join(dir, "artifact.html");
+    await writeFile(artifact, "<!doctype html><html><body><h1>hi</h1></body></html>");
+    const server = await serve({
+      env: { LAVISH_AXI_ALLOW_FRAMING: "Proxy.Example" },
+      port: 0,
+      stateFile: path.join(dir, "state.json"),
+      version: "9.9.9-test",
+      host: "127.0.0.1",
+      linkHost: "127.0.0.1",
+      allowedHosts: ["proxy.example", "other.example"],
+    });
+    try {
+      const { key } = await fetch(`http://127.0.0.1:${server.port}/api/sessions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file: artifact }),
+      }).then((res) => res.json());
+      const chrome = (host, headers = {}) => rawRequest(server.port, `/session/${key}`, { host, headers });
+      const assertFramable = (res, label) => {
+        assert.equal(res.status, 200, label);
+        assert.equal(res.headers["x-frame-options"], undefined, label);
+        assert.equal(res.headers["content-security-policy"], undefined, label);
+      };
+      const assertDenied = (res, label) => {
+        assert.equal(res.status, 200, label);
+        assert.equal(res.headers["x-frame-options"], "DENY", label);
+        assert.match(String(res.headers["content-security-policy"]), /frame-ancestors 'none'/, label);
+      };
+
+      const loopback = `127.0.0.1:${server.port}`;
+      assertFramable(
+        await chrome(loopback, { "x-forwarded-host": "proxy.example" }),
+        "proxy sends upstream Host and the listed public X-Forwarded-Host",
+      );
+      assertFramable(
+        await chrome(loopback, { "x-forwarded-host": "evil.example, proxy.example:443" }),
+        "outermost X-Forwarded-Host decides, as in the Host allowlist",
+      );
+      assertFramable(await chrome(`proxy.example:${server.port}`), "proxy preserves the listed Host");
+      assertDenied(await chrome(loopback), "direct loopback request");
+      assertDenied(
+        await chrome(`proxy.example:${server.port}`, { "x-forwarded-host": "other.example" }),
+        "an unlisted outermost X-Forwarded-Host keeps DENY even when Host is listed",
+      );
+      assertDenied(
+        await chrome(loopback, { "x-forwarded-host": "proxy.example, other.example" }),
+        "an unlisted outermost X-Forwarded-Host keeps DENY",
+      );
+    } finally {
+      await server.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("LAVISH_AXI_ALLOW_FRAMING without a hostname keeps the chrome refusing to be framed", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  try {
+    const artifact = path.join(dir, "artifact.html");
+    await writeFile(artifact, "<!doctype html><html><body><h1>hi</h1></body></html>");
+    for (const value of ["", "   ", "*"]) {
+      const server = await serve({
+        env: { LAVISH_AXI_ALLOW_FRAMING: value },
+        port: 0,
+        stateFile: path.join(dir, "state.json"),
+        version: "9.9.9-test",
+        host: "127.0.0.1",
+        linkHost: "127.0.0.1",
+        allowedHosts: ["proxy.example"],
+      });
+      try {
+        const { key } = await fetch(`http://127.0.0.1:${server.port}/api/sessions`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ file: artifact }),
+        }).then((res) => res.json());
+        for (const headers of [{}, { "x-forwarded-host": "proxy.example" }]) {
+          const res = await rawRequest(server.port, `/session/${key}`, {
+            host: `127.0.0.1:${server.port}`,
+            headers,
+          });
+          assert.equal(res.status, 200);
+          assert.equal(res.headers["x-frame-options"], "DENY", JSON.stringify({ value, headers }));
+          assert.match(String(res.headers["content-security-policy"]), /frame-ancestors 'none'/);
+        }
+      } finally {
+        await server.close();
+      }
+    }
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -3231,7 +3654,7 @@ test("stale diagnostic passes are ignored after a newer artifact load", async ()
   }
 });
 
-test("stale layout prompts return a conflict without entering feedback", async () => {
+test("stale layout prompts alone return 409 and a mixed Send & End delivers only the valid feedback", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const artifact = path.join(dir, "artifact.html");
   await writeFile(artifact, "<!doctype html><html><body></body></html>");
@@ -3294,6 +3717,49 @@ test("stale layout prompts return a conflict without entering feedback", async (
         .status,
       "waiting",
     );
+
+    const poll = () =>
+      fetch(`${base}/api/poll?file=${encodeURIComponent(artifact)}&timeoutMs=100`).then((res) => res.json());
+    const postMixed = () =>
+      fetch(`${base}/api/${key}/prompts`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: base },
+        body: JSON.stringify({
+          endSession: true,
+          prompts: [
+            { ...prepared.prompt, tag: "layout-warnings", prompt_id: "stale" },
+            { prompt: "Keep the chart", tag: "message", prompt_id: "note" },
+          ],
+        }),
+      });
+    const mixed = await postMixed();
+    assert.equal(mixed.status, 200);
+    const queued = await mixed.json();
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.pending_prompts, 1);
+    assert.deepEqual(queued.rejected_warning_ids, [recorded.warnings[0].id]);
+    assert.deepEqual(queued.rejected_prompt_ids, ["stale"]);
+    assert.equal(queued.warnings[0].status, "resolved");
+    assert.deepEqual(
+      queued.chat.map((entry) => entry.prompt_id),
+      ["note"],
+    );
+    const feedback = await poll();
+    assert.equal(feedback.status, "feedback");
+    assert.deepEqual(
+      feedback.prompts.map((prompt) => prompt.prompt),
+      ["Keep the chart"],
+    );
+    assert.ok(!feedback.session_ended);
+    const retry = await postMixed();
+    assert.equal(retry.status, 409);
+    const retryConflict = await retry.json();
+    assert.deepEqual(retryConflict.rejected_prompt_ids, ["stale"]);
+    assert.deepEqual(
+      retryConflict.chat.map((entry) => entry.prompt_id),
+      ["note"],
+    );
+    assert.equal((await poll()).status, "waiting");
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
@@ -6574,6 +7040,31 @@ test("extractArtifactHead pulls a data-URI favicon and title from the artifact h
   assert.match(faviconTag, /viewBox='0 0 100 100'/, "data-URI '>' chars must not truncate the tag");
   assert.match(faviconTag, /<\/svg>">$/, "the full link tag is captured");
   assert.equal(title, "Weekly Board");
+});
+
+test("extractArtifactHead ignores a <title> mentioned inside an HTML comment", () => {
+  const artifact = `<!doctype html><html><head>
+    <!-- Run title (appears in <title> and the header meta) -->
+    <title>Real Board</title>
+    </head><body></body></html>`;
+  assert.equal(extractArtifactHead(artifact).title, "Real Board");
+
+  const multiline = `<head><!--
+    <title>Draft</title>
+    -->
+    <title>Final</title></head>`;
+  assert.equal(extractArtifactHead(multiline).title, "Final");
+
+  assert.equal(extractArtifactHead("<head><!-- <title>Only in a comment</title> --></head>").title, "");
+});
+
+test("extractArtifactHead keeps the title when a '<!--' is not a comment", () => {
+  // Browsers read script and style contents as raw text, so a "<!--" there opens no comment.
+  assert.equal(
+    extractArtifactHead('<head><script>const marker = "<!--";</script><title>Board</title></head>').title,
+    "Board",
+  );
+  assert.equal(extractArtifactHead("<head><style>/* <!-- */</style><title>Board</title></head>").title, "Board");
 });
 
 test("extractArtifactHead handles shortcut icon and absolute hrefs", () => {

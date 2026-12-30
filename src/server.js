@@ -61,17 +61,20 @@ import { injectLavishSdk } from "./html-transform.js";
 import {
   bindHost,
   extraAllowedHosts,
+  framingAllowedHosts,
   hostForUrl,
   IPV6_LOOPBACK_HOST,
   isWildcardHost,
   LOOPBACK_HOST,
+  publicOrigin,
   resolveConcreteListenHosts,
   resolveLinkHost,
   resolveListenHosts,
   sanitizeListenHosts,
   stateId,
 } from "./paths.js";
-import { detectTailscale } from "./tailscale.js";
+import { detectTailscale, TAILSCALE_COMMAND_FAILED } from "./tailscale.js";
+import { localInterfaceAddresses } from "./local-address.js";
 import { artifactTreeRoot, isArtifactPathError, isHtmlPath, resolveAllowedArtifactFile } from "./artifact-path.js";
 import { canonicalFile, SessionStore, sessionKey } from "./session-store.js";
 import { AsyncMutex } from "./async-mutex.js";
@@ -306,18 +309,22 @@ export async function serve({
   linkHost: linkHostName,
   allowedHosts,
   detectTailscale: detectTailscaleFn,
+  localAddresses = localInterfaceAddresses,
   lookupHost,
   extraListenHosts = [],
   bindRecoveryDelaysMs = BIND_RECOVERY_DELAYS_MS,
   whiteboardAssetsDir = defaultWhiteboardAssetsDir(),
 } = {}) {
+  const publicUrl = publicOrigin(env);
+  const publicHostname = publicUrl ? hostnameFromHostHeader(new URL(publicUrl).host) : null;
   // Keep the transport dependency off fast metadata paths such as `--version`.
   const { WebSocket, WebSocketServer } = await import("ws");
-  const extraHosts = allowedHosts ?? extraAllowedHosts(env);
+  const extraHosts = [...(allowedHosts ?? extraAllowedHosts(env)), ...(publicHostname ? [publicHostname] : [])];
   const envHost = env.LAVISH_AXI_HOST?.trim();
   const autoTailscale = !envHost;
   const detect = detectTailscaleFn === undefined ? detectTailscale : detectTailscaleFn;
-  const tailscale = !hosts?.length && autoTailscale && typeof detect === "function" ? await detect() : null;
+  let tailscale = !hosts?.length && autoTailscale && typeof detect === "function" ? await detect() : null;
+  if (tailscale === TAILSCALE_COMMAND_FAILED) tailscale = undefined;
   const requestedListenHosts = sanitizeListenHosts(
     hosts?.length
       ? [...hosts, ...extraListenHosts]
@@ -328,8 +335,8 @@ export async function serve({
     ...lookupOptions,
     keepUnresolved: true,
   });
-  const activeTailscaleNetwork = tailscaleNetworkKey(tailscale);
   const serverStateId = stateId(stateFile);
+  const serverProcessId = crypto.randomUUID();
   let tailscalePhoneReady = false;
   let tailscaleDetectionWarning = typeof tailscale?.warning === "string" ? tailscale.warning : "";
   // Requested addresses that have not bound yet, with the last error for each. Background recovery
@@ -517,8 +524,13 @@ export async function serve({
     networkReconcilePromise = (async () => {
       try {
         const detectedTailscale = await detect();
-        const detectedNetwork = tailscaleNetworkKey(detectedTailscale);
-        const stale = detectedNetwork !== activeTailscaleNetwork;
+        if (detectedTailscale === undefined || shuttingDown) return false;
+        if (detectedTailscale === TAILSCALE_COMMAND_FAILED) return boundTailscaleAddressRemoved();
+        if (tailscale === undefined) {
+          await adoptInitialTailscaleNetwork(detectedTailscale);
+          return false;
+        }
+        const stale = tailscaleNetworkKey(detectedTailscale) !== tailscaleNetworkKey(tailscale);
         if (stale) {
           tailscaleDetectionWarning = typeof detectedTailscale?.warning === "string" ? detectedTailscale.warning : "";
         }
@@ -534,6 +546,35 @@ export async function serve({
     } finally {
       networkReconcilePromise = null;
     }
+  }
+
+  // A failed status command is a disconnect only when the automatic address this server bound has
+  // left the machine. An empty interface listing proves nothing.
+  function boundTailscaleAddressRemoved() {
+    if (!tailscalePhoneReady) return false;
+    const addresses = localAddresses();
+    return addresses.length > 0 && !addresses.includes(tailscale.ipv4);
+  }
+
+  // A startup timeout left us with no identity to compare against. Complete
+  // the automatic bind in this process without evicting its live reviewers.
+  async function adoptInitialTailscaleNetwork(detected) {
+    tailscale = detected;
+    tailscaleDetectionWarning = detected?.warning || "";
+    const address = detected?.ipv4;
+    if (address && isIP(address) === 4 && !isWildcardHost(address) && !listenHosts.includes(address)) {
+      listenHosts.push(address);
+      try {
+        await listenOnce(address);
+      } catch (error) {
+        if (shuttingDown) return;
+        pendingBinds.set(address, error instanceof Error ? error : new Error(String(error)));
+        // Logged once here, like a startup bind failure; the retries that follow stay quiet.
+        writeLog(`[lavish] WARNING: ${describeBindFailure(address, error)}`);
+        scheduleBindRecovery();
+      }
+    }
+    applyNetworkState();
   }
 
   function finishFeedbackDelivery(key, result) {
@@ -661,9 +702,14 @@ export async function serve({
     allowedHosts: extraHosts,
   });
   const allowAnyHostname = allowsAllHosts(extraHosts);
+  const framingHostnames = new Set(framingAllowedHosts(env));
+
+  function linkOrigin() {
+    return publicUrl ?? `http://${hostForUrl(resolvedLinkHost)}:${publicPort}`;
+  }
 
   function workingUrlFor(req, { includeSessionPath = true } = {}) {
-    const origin = `http://${hostForUrl(resolvedLinkHost)}:${publicPort}`;
+    const origin = linkOrigin();
     if (includeSessionPath && typeof req.path === "string" && req.path.startsWith("/session/")) {
       return `${origin}${req.path}`;
     }
@@ -778,6 +824,7 @@ export async function serve({
       app: "lavish-axi",
       version,
       state_id: serverStateId,
+      process_id: serverProcessId,
       state_dir: path.dirname(stateFile),
       // Where this process is listening and every address it was asked to serve (bound or still
       // retrying). The CLI uses both to find one daemon per port whatever host it was configured
@@ -818,7 +865,7 @@ export async function serve({
       const key = sessionKey(file);
       const reopen = Boolean(req.body.reopen);
       const existing = await store.findByKey(key);
-      const sessionUrl = `http://${hostForUrl(resolvedLinkHost)}:${publicPort}/session/${key}`;
+      const sessionUrl = `${linkOrigin()}/session/${key}`;
       // A user-initiated end (ending or send-and-ending from the browser) means the human
       // deliberately closed the review surface. Silently reopening it on the next
       // `lavish-axi <file>` is the exact behavior this route exists to prevent - require an
@@ -1146,7 +1193,6 @@ export async function serve({
         res.status(403).json({ error: "cross-origin prompt submission rejected" });
         return;
       }
-      const shouldEndSession = Boolean(req.body?.endSession || req.body?.end_session);
       const hasLayoutWarningPrompt = Array.isArray(req.body?.prompts)
         ? req.body.prompts.some((prompt) => prompt?.tag === "layout-warnings")
         : false;
@@ -1178,25 +1224,28 @@ export async function serve({
         });
         return;
       }
-      const session = result;
-      if (session.conflict) {
+      if (result.conflict) {
         res.status(409).json({
           status: "conflict",
           error: "a layout warning changed before it was sent; review the warning again",
-          warning_ids: session.warning_ids,
-          warnings: session.warnings,
+          warning_ids: result.warning_ids,
+          rejected_prompt_ids: result.rejected_prompt_ids,
+          warnings: result.warnings,
+          ...serializeChatSync(result.session),
         });
         return;
       }
+      const session = result;
       const freshFeedback = session.fresh_feedback === true;
-      if (shouldEndSession) clearFeedbackDelivery(req.params.key, activePolls, deliveredFeedback, events);
+      const sessionEnded = session.status === "ended";
+      if (sessionEnded) clearFeedbackDelivery(req.params.key, activePolls, deliveredFeedback, events);
       let publishedSession = session;
       if (hasLayoutWarningPrompt) {
         await syncOutstandingRepairs(req.params.key);
         publishedSession = (await store.findByKey(req.params.key)) || session;
         events.emit("layout-warnings", req.params.key, serializeLayoutWarnings(publishedSession.layout_warnings));
       }
-      if (shouldEndSession) events.emit("ended", req.params.key, publishedSession.ended_by);
+      if (sessionEnded) events.emit("ended", req.params.key, publishedSession.ended_by);
       else if (freshFeedback) events.emit("feedback", req.params.key, publishedSession.ended_by);
       // The accepted batch is part of the conversation now: answer with the transcript so the
       // sending chrome can settle its queued bubbles in place, and sync every other tab of this
@@ -1205,9 +1254,16 @@ export async function serve({
       res.json({
         status: "queued",
         pending_prompts: publishedSession.pending_prompts,
+        ...(session.rejected_warning_ids
+          ? {
+              rejected_warning_ids: session.rejected_warning_ids,
+              rejected_prompt_ids: session.rejected_prompt_ids,
+              warnings: serializeLayoutWarnings(publishedSession.layout_warnings),
+            }
+          : {}),
         ...serializeChatSync(publishedSession),
       });
-      if (shouldEndSession) await shutdownIfNoLiveSessions();
+      if (sessionEnded) await shutdownIfNoLiveSessions();
     } catch (error) {
       next(error);
     }
@@ -1485,8 +1541,12 @@ export async function serve({
       // /artifact/* is framed by this page and /whiteboard-frame is framed by
       // that artifact document, whose sandbox gives it an opaque origin no
       // frame-ancestors expression can name.
-      res.setHeader("x-frame-options", "DENY");
-      res.setHeader("content-security-policy", "frame-ancestors 'none'");
+      // LAVISH_AXI_ALLOW_FRAMING lets a reverse proxy own framing policy, but
+      // only for the hostnames it names, so direct listeners keep refusing.
+      if (!framingAllowedForRequest(req, framingHostnames)) {
+        res.setHeader("x-frame-options", "DENY");
+        res.setHeader("content-security-policy", "frame-ancestors 'none'");
+      }
       res.type("html").send(
         createChromeHtml(session, {
           layoutGateEnabled: shouldEnableLayoutGate(req.query || {}),
@@ -2631,6 +2691,21 @@ export function isAllowedRequestHost({ host, forwardedHost }, allowedHostnames) 
   return isAllowedHostHeader(forwarded.split(",").pop(), allowedHostnames);
 }
 
+// Whether a chrome response may omit its framing refusal. The effective public
+// host is the outermost X-Forwarded-Host when one is present (the same value the
+// Host allowlist validates), else Host. Only a hostname the operator listed in
+// LAVISH_AXI_ALLOW_FRAMING qualifies, so a request straight to a listener keeps
+// DENY unless that listener's own name was listed.
+function framingAllowedForRequest(req, framingHostnames) {
+  if (!framingHostnames.size) return false;
+  const forwarded = String(req.headers["x-forwarded-host"] || "")
+    .split(",")
+    .pop()
+    .trim();
+  const authority = parseHostAuthority(forwarded || req.headers.host || "");
+  return authority !== null && framingHostnames.has(authority.hostname);
+}
+
 function hasPresentOriginOrReferer(req) {
   return Boolean(req.get("origin") || req.get("referer"));
 }
@@ -2993,8 +3068,11 @@ export function extractArtifactHead(html) {
     faviconTag = `<link rel="icon" href="${safeHref}">`;
   }
   let title = "";
-  const titleMatch = head.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  if (titleMatch) title = titleMatch[1].replace(/\s+/g, " ").trim();
+  // A comment may mention <title> (templates do), and script/style text is raw, so a "<!--" there is
+  // no comment. Skip complete comments and whole script/style elements; the first <title> left wins.
+  const titleScan = /<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>|<title[^>]*>([\s\S]*?)<\/title>/gi;
+  const titleMatch = [...head.matchAll(titleScan)].find((match) => match[2] !== undefined);
+  if (titleMatch) title = titleMatch[2].replace(/\s+/g, " ").trim();
   return { faviconTag, title };
 }
 

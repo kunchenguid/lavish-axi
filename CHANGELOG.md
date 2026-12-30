@@ -1,5 +1,70 @@
 # Changelog
 
+## [0.1.104](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.103...lavish-axi-v0.1.104) (2026-12-24)
+
+
+### Bug Fixes
+
+* **chrome:** let the artifact follow the system color scheme ([#545](https://github.com/kunchenguid/lavish-axi/issues/545)) ([6e34d63](https://github.com/kunchenguid/lavish-axi/commit/6e34d63a4a0ae0baa2ff622a1bde8f9846339257))
+
+## [0.1.103](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.102...lavish-axi-v0.1.103) (2026-12-22)
+
+
+### Features
+
+* **server:** add LAVISH_AXI_ALLOW_FRAMING for reverse-proxy framing ([#543](https://github.com/kunchenguid/lavish-axi/issues/543)) ([f50f55e](https://github.com/kunchenguid/lavish-axi/commit/f50f55e7e62ece1aa044c48d27dd626d8bea9d76)), closes [#383](https://github.com/kunchenguid/lavish-axi/issues/383)
+
+
+### Bug Fixes
+
+* keep the newest revision rounds in the Revisions legend ([#539](https://github.com/kunchenguid/lavish-axi/issues/539)) ([eee6367](https://github.com/kunchenguid/lavish-axi/commit/eee6367068ac283a1c9cfc9af7d822fba76097cd))
+
+## [0.1.102](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.101...lavish-axi-v0.1.102) (2026-12-20)
+
+
+### Bug Fixes
+
+* **review:** keep stale layout selections from blocking feedback ([#534](https://github.com/kunchenguid/lavish-axi/issues/534)) ([dcf79ba](https://github.com/kunchenguid/lavish-axi/commit/dcf79bab93aa990ddf388736ec92c775ce7ff2d7))
+* **server:** keep reviews open when Tailscale times out ([#535](https://github.com/kunchenguid/lavish-axi/issues/535)) ([fabe952](https://github.com/kunchenguid/lavish-axi/commit/fabe9521027f0425e7a22348910c33187bf88b91))
+
+## [0.1.101](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.100...lavish-axi-v0.1.101) (2026-12-18)
+
+
+### Bug Fixes
+
+* **session:** keep lone surrogates out of persisted snapshot text ([#532](https://github.com/kunchenguid/lavish-axi/issues/532)) ([6a03f33](https://github.com/kunchenguid/lavish-axi/commit/6a03f33c0d4e932f601948aaf93a1ccb4180979d))
+
+## [0.1.100](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.99...lavish-axi-v0.1.100) (2026-11-27)
+
+
+### Features
+
+* **server:** support public session URL origins ([#514](https://github.com/kunchenguid/lavish-axi/issues/514)) ([0159b44](https://github.com/kunchenguid/lavish-axi/commit/0159b443b7f999ac09f0aa2605e3a1d9ced81e6e))
+
+## [0.1.99](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.98...lavish-axi-v0.1.99) (2026-11-26)
+
+
+### Bug Fixes
+
+* **cli:** discover the server on loopback only unless the interface sweep is enabled ([#515](https://github.com/kunchenguid/lavish-axi/issues/515)) ([8d02fc3](https://github.com/kunchenguid/lavish-axi/commit/8d02fc36967406eb88f20240dcfcdbed3878d016))
+
+## [0.1.98](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.97...lavish-axi-v0.1.98) (2026-11-17)
+
+
+### Bug Fixes
+
+* **cli:** run the shared server from the state dir, not the caller's folder ([#497](https://github.com/kunchenguid/lavish-axi/issues/497)) ([589681f](https://github.com/kunchenguid/lavish-axi/commit/589681fe1e85f365c8f0747202f8d40fb606e13a))
+* **cli:** stop discovery from retiring the kept server through a proxy alias ([#503](https://github.com/kunchenguid/lavish-axi/issues/503)) ([d0c1667](https://github.com/kunchenguid/lavish-axi/commit/d0c166703d8f18567751a0af48da8071e7b5c923))
+* **server:** ignore HTML comments when reading the artifact title ([#501](https://github.com/kunchenguid/lavish-axi/issues/501)) ([fa70396](https://github.com/kunchenguid/lavish-axi/commit/fa70396c75a6b792be859e036984fcfd6ace9792))
+
+## [0.1.97](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.96...lavish-axi-v0.1.97) (2026-11-13)
+
+
+### Bug Fixes
+
+* **sdk:** keep annotation selectors unique so a click reopens only its own queued note ([#493](https://github.com/kunchenguid/lavish-axi/issues/493)) ([d331d40](https://github.com/kunchenguid/lavish-axi/commit/d331d40561ed2dfac878526e18c6a36c10219bb9))
+* **sdk:** place the reveal marker on the settled target after the smooth scroll ([#491](https://github.com/kunchenguid/lavish-axi/issues/491)) ([b184b58](https://github.com/kunchenguid/lavish-axi/commit/b184b5804e24b9edf618ac8a1c59308a9a2dc8d8))
+
 ## [0.1.96](https://github.com/kunchenguid/lavish-axi/compare/lavish-axi-v0.1.95...lavish-axi-v0.1.96) (2026-10-29)
 
 

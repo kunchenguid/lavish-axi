@@ -37,15 +37,20 @@ export function tailscaleCommandCandidates(platform = process.platform, env = pr
  * @returns {TailscaleNet | null}
  */
 export function parseTailscaleStatus(raw) {
+  const status = readTailscaleStatus(raw);
+  return status && !("warning" in status) ? status : null;
+}
+
+/** @returns {TailscaleNet | IncompleteTailscaleNet | null | undefined} */
+function readTailscaleStatus(raw) {
   let data;
   try {
     data = JSON.parse(raw);
   } catch {
-    return null;
+    return undefined;
   }
-  if (!data || typeof data !== "object") return null;
-  const state = String(data.BackendState || "");
-  if (state !== "Running") return null;
+  if (typeof data?.BackendState !== "string" || !data.BackendState) return undefined;
+  if (data.BackendState !== "Running") return null;
 
   const ips = [];
   const selfIps = data.Self && Array.isArray(data.Self.TailscaleIPs) ? data.Self.TailscaleIPs : [];
@@ -54,7 +59,7 @@ export function parseTailscaleStatus(raw) {
     if (typeof ip === "string") ips.push(ip.trim());
   }
   const ipv4 = ips.find((ip) => isIP(ip) === 4);
-  if (!ipv4) return null;
+  if (!ipv4) return undefined;
 
   const dnsRaw = typeof data.Self?.DNSName === "string" ? data.Self.DNSName.trim() : "";
   const magicDnsName = dnsRaw.replace(/\.$/, "").toLowerCase();
@@ -64,7 +69,12 @@ export function parseTailscaleStatus(raw) {
     labels.length < 2 ||
     labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
   ) {
-    return null;
+    return {
+      ipv4: null,
+      magicDnsName: null,
+      warning:
+        "Tailscale is running but MagicDNS is unavailable; there is no phone access. Lavish remains available on loopback.",
+    };
   }
   return { ipv4, magicDnsName };
 }
@@ -89,10 +99,16 @@ async function resolveTailscaleCommand(command, env) {
 }
 
 /**
- * Detect a running Tailscale node on this machine. Missing binary, a stopped
- * tailnet, or any error returns null - never throws.
+ * Returned when a status command exited unsuccessfully within the deadline and
+ * no candidate gave a conclusive answer. It is not proof of a disconnect.
+ */
+export const TAILSCALE_COMMAND_FAILED = Object.freeze({ commandFailed: true });
+
+/**
+ * A missing executable or a stopped tailnet returns null. An inconclusive
+ * probe returns undefined so a busy machine cannot masquerade as a disconnect.
  * @param {{ execFile?: typeof execFileAsync, timeoutMs?: number, commands?: string[], now?: () => number, env?: NodeJS.ProcessEnv, resolveCommand?: typeof resolveTailscaleCommand }} [options]
- * @returns {Promise<TailscaleNet | IncompleteTailscaleNet | null>}
+ * @returns {Promise<TailscaleNet | IncompleteTailscaleNet | typeof TAILSCALE_COMMAND_FAILED | null | undefined>}
  */
 export async function detectTailscale({
   execFile = execFileAsync,
@@ -103,12 +119,15 @@ export async function detectTailscale({
   resolveCommand = resolveTailscaleCommand,
 } = {}) {
   const deadline = now() + timeoutMs;
-  let incompleteRunningStatus = false;
+  let attempted = false;
+  let exitedUnsuccessfully = false;
+  let fallback;
   for (const command of commands) {
     if (deadline - now() <= 0) break;
     try {
       const resolvedCommand = await resolveCommand(command, env);
       if (!resolvedCommand) continue;
+      attempted = true;
       const remainingMs = deadline - now();
       if (remainingMs <= 0) break;
       const { stdout } = await execFile(resolvedCommand, ["status", "--json"], {
@@ -116,36 +135,18 @@ export async function detectTailscale({
         maxBuffer: 2_000_000,
         encoding: "utf8",
       });
-      const raw = String(stdout || "");
-      const status = parseTailscaleStatus(raw);
-      if (status) return status;
-      incompleteRunningStatus ||= isIncompleteRunningTailscaleStatus(raw);
-    } catch {
-      continue;
+      const status = readTailscaleStatus(String(stdout || ""));
+      if (status?.ipv4) return status;
+      // A usable candidate wins over an incomplete one, which wins over a
+      // confirmed stop. A failed fallback cannot erase a conclusive result.
+      if (status !== undefined) fallback ??= status;
+    } catch (error) {
+      attempted = true;
+      if (typeof error?.code === "number" && !error.killed) exitedUnsuccessfully = true;
     }
   }
-  if (incompleteRunningStatus) {
-    return {
-      ipv4: null,
-      magicDnsName: null,
-      warning:
-        "Tailscale is running but MagicDNS is unavailable; there is no phone access. Lavish remains available on loopback.",
-    };
-  }
-  return null;
-}
-
-function isIncompleteRunningTailscaleStatus(raw) {
-  let data;
-  try {
-    data = JSON.parse(raw);
-  } catch {
-    return false;
-  }
-  if (!data || typeof data !== "object" || String(data.BackendState || "") !== "Running") return false;
-  const addresses = [
-    ...(Array.isArray(data.Self?.TailscaleIPs) ? data.Self.TailscaleIPs : []),
-    ...(Array.isArray(data.TailscaleIPs) ? data.TailscaleIPs : []),
-  ];
-  return addresses.some((address) => typeof address === "string" && isIP(address.trim()) === 4);
+  if (fallback !== undefined) return fallback;
+  if (now() >= deadline) return undefined;
+  if (exitedUnsuccessfully) return TAILSCALE_COMMAND_FAILED;
+  return attempted ? undefined : null;
 }

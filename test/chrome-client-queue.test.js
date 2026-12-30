@@ -3521,6 +3521,129 @@ test("a stale queued layout prompt remains available for user re-decision", asyn
   assert.equal(chrome.warningRows()[0].children[1].children[2].children[1].textContent, "Queued for send");
 });
 
+for (const action of ["send", "sendAndEnd"]) {
+  test(`${action} preserves only the stale selection when a newer selection shares its warning id`, async () => {
+    const selection = (id, revision) => ({
+      prompt_id: id,
+      tag: "layout-warnings",
+      prompt: "Fix this layout issue",
+      target: { type: "layout-warnings", artifact_revision: revision, warnings: [{ id: "w1" }] },
+    });
+    const stale = selection("old", 1);
+    const current = selection("current", 2);
+    const note = { tag: "message", prompt_id: "note", prompt: "Keep the chart" };
+    const posts = [];
+    const storage = new Map();
+    const fetchImpl = async (url, init) => {
+      if (!url.endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      posts.push(JSON.parse(init.body));
+      if (posts.length > 1) {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({ status: "conflict", rejected_prompt_ids: ["old"], warning_ids: ["w1"] }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          status: "queued",
+          rejected_prompt_ids: ["old"],
+          rejected_warning_ids: ["w1"],
+          warnings: [warningPayload({ status: "queued", selectable: false })],
+          chat: [note, current].map((p) => chatEntryForPrompt(p, "2026-10-01T00:00:00.000Z")),
+          chat_revision: 2,
+        }),
+      };
+    };
+    const chrome = await createChromeHarness({ storage, storedQueue: [stale, note, current], fetchImpl });
+    chrome.element(action).click();
+    chrome.sendSnapshot("");
+    await flushPromises();
+
+    assert.equal(Boolean(posts[0].endSession), action === "sendAndEnd");
+    assert.deepEqual(
+      chrome.queued().map((prompt) => prompt.prompt_id),
+      ["old"],
+    );
+    assert.match(chrome.element("queuedLog").innerHTML, /Stale/);
+    assert.match(chrome.element("sendHint").textContent, /other feedback was sent/i);
+    if (action === "sendAndEnd") assert.match(chrome.element("sendHint").textContent, /session remains open/i);
+    assert.equal(storage.has("lavish-axi:terminal:abc"), false);
+    assert.equal(chrome.element("chatInput").disabled, false);
+    assert.equal(chrome.element("sendAndEnd").disabled, false);
+
+    const reloaded = await createChromeHarness({ storage, fetchImpl });
+    assert.match(reloaded.element("queuedLog").innerHTML, /Stale/);
+    reloaded.element("send").click();
+    reloaded.sendSnapshot("");
+    await flushPromises();
+    assert.deepEqual(posts[1].prompts, [stale], "retry sends no accepted notes or browser-only flags");
+    assert.match(reloaded.element("queuedLog").innerHTML, /Stale/);
+    assert.match(reloaded.element("sendHint").textContent, /layout issue selection changed/i);
+
+    queueHeadingNote(chrome, "New feedback");
+    const [remove] = chrome.element("queuedLog").querySelectorAll(".queued-remove");
+    remove.click({ stopPropagation() {} });
+    assert.equal(chrome.element("sendHint").hidden, true);
+    assert.deepEqual(
+      chrome.queued().map((p) => p.prompt),
+      ["New feedback"],
+    );
+  });
+}
+
+test("a truncated partial Send & End reply can be retried without losing the stale selection", async () => {
+  const stale = {
+    prompt_id: "old",
+    tag: "layout-warnings",
+    prompt: "Fix the layout",
+    target: { type: "layout-warnings", artifact_revision: 1, warnings: [{ id: "w1" }] },
+  };
+  const note = { tag: "message", prompt_id: "note", prompt: "Keep the chart" };
+  const posts = [];
+  const chrome = await createChromeHarness({
+    storedQueue: [stale, note],
+    fetchImpl: async (url, init) => {
+      if (!url.endsWith("/prompts")) return { ok: true, json: async () => ({}) };
+      posts.push(JSON.parse(init.body));
+      if (posts.length === 1) return { ok: true, json: async () => JSON.parse("{") };
+      // Only the layout selection is still outstanding on the server.
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({
+          status: "conflict",
+          warning_ids: ["w1"],
+          rejected_prompt_ids: ["old"],
+          chat: [chatEntryForPrompt(note, "2026-10-01T00:00:00.000Z")],
+          chat_revision: 1,
+        }),
+      };
+    },
+  });
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  assert.deepEqual(
+    chrome.queued().map((p) => p.prompt_id),
+    ["old", "note"],
+  );
+  assert.equal(chrome.element("sendAndEnd").disabled, false);
+  assert.match(chrome.element("sendHint").textContent, /retry the same batch/i);
+
+  chrome.element("sendAndEnd").click();
+  chrome.sendSnapshot("");
+  await flushPromises();
+  assert.deepEqual(posts[1], posts[0]);
+  assert.deepEqual(
+    chrome.queued().map((p) => p.prompt_id),
+    ["old"],
+  );
+  assert.match(chrome.element("queuedLog").innerHTML, /Stale/);
+  assert.equal(chrome.element("chatInput").disabled, false);
+});
+
 test("dismissing a warning asks the server and never clears it locally on failure", async () => {
   const posts = [];
   const chrome = await createChromeHarness({
@@ -8830,6 +8953,18 @@ test("the artifact learns which elements carry a queued note, never the note its
   assert.deepEqual(JSON.parse(JSON.stringify(anchors)), { type: "lavish:queuedAnchors", selectors: ["main > h2"] });
 });
 
+// The artifact walks the list newest first, so a selector a newer note carries again must sit at
+// that newer note, after a selector queued in between; otherwise the in-between note would win.
+test("the artifact's queued-anchor list places each selector at its newest note", async () => {
+  const chrome = await createChromeHarness();
+  queueHeadingNote(chrome, "Make this heading bigger", "main > h2");
+  queueHeadingNote(chrome, "Make this heading blue", "main > h2:nth-of-type(2)");
+  queueHeadingNote(chrome, "Make this heading bold", "main > h2");
+
+  const anchors = chrome.postedToFrame.filter((message) => message.type === "lavish:queuedAnchors").at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(anchors.selectors)), ["main > h2:nth-of-type(2)", "main > h2"]);
+});
+
 test("clicking an annotated element in the artifact opens its queued note", async () => {
   const chrome = await createChromeHarness();
   queueHeadingNote(chrome, "First thought");
@@ -9182,6 +9317,31 @@ test("whiteboard init flags libraries that changed between the libraries and sou
   });
   assert.equal(failed.librariesUnavailable, true);
   assert.equal(JSON.stringify(failed.libraries), "[]");
+});
+
+// A selector past the 240/300-char caps that table-cell.js and layout-warnings.js put on
+// their own target fields still anchors in full: the queued-anchor list and the reopen lookup
+// use `prompt.selector`, which the chrome never shortens.
+test("a queued note with a very long selector is announced and reopened by its full selector", async () => {
+  const chrome = await createChromeHarness();
+  const selector = "html > body > " + Array.from({ length: 120 }, () => "div").join(" > ") + " > td";
+  assert.ok(selector.length > 512);
+  chrome.sendFrameMessage({
+    type: "lavish:queuePrompt",
+    prompt: {
+      prompt: "Fix this cell",
+      selector,
+      tag: "td",
+      text: "42",
+      target: { type: "table-cell", selector: selector.slice(0, 240), rowLabel: "", columnLabel: "", text: "42" },
+    },
+  });
+
+  const anchors = chrome.postedToFrame.filter((message) => message.type === "lavish:queuedAnchors").at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(anchors)).selectors, [selector]);
+
+  chrome.sendFrameMessage({ type: "lavish:editQueuedAnchor", selector });
+  assert.match(chrome.element("queuedLog").innerHTML, /class="queued-edit-input"[^>]*>Fix this cell</);
 });
 
 // ---- Desktop conversation panel collapse ----
