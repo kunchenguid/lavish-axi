@@ -16,6 +16,9 @@ const reviewStateStorageKey = "lavish-axi:review-state:" + key;
 // Drafts Lavish could not replay. The text outlives the draft that carried it, so the user can
 // still read and copy it after the anchor it was written against is gone for good.
 const retiredDraftStorageKey = "lavish-axi:retired-drafts:" + key;
+// Settings the artifact saves through `lavish.storage`. Its sandboxed frame has no storage of its
+// own, so each one lives in this page's localStorage under its own key, scoped to the session.
+const artifactStoragePrefix = "lavish-axi:artifact-storage:" + key + ":";
 /** @type {any[]} */
 const retiredDraftNodes = [];
 const internalQueueKeyField = "_lavishQueueKey";
@@ -381,6 +384,32 @@ function saveJsonState(storageKey, value) {
   } catch {
     // The in-memory state still works if browser storage is unavailable.
     return false;
+  }
+}
+
+function handleArtifactStorage(msg) {
+  const requestId = msg.request_id;
+  if (typeof requestId !== "string" || !requestId) return;
+  const reply = (result) => postToFrame({ type: "lavish:storageResult", request_id: requestId, ...result });
+  const name = msg.name;
+  if (typeof name !== "string") {
+    reply({ ok: false, error: "lavish.storage needs a string name" });
+    return;
+  }
+  try {
+    if (msg.op === "get") {
+      reply({ ok: true, value: localStorage.getItem(artifactStoragePrefix + name) });
+    } else if (msg.op === "set" && typeof msg.value === "string") {
+      localStorage.setItem(artifactStoragePrefix + name, msg.value);
+      reply({ ok: true, value: null });
+    } else if (msg.op === "remove") {
+      localStorage.removeItem(artifactStoragePrefix + name);
+      reply({ ok: true, value: null });
+    } else {
+      reply({ ok: false, error: "unsupported lavish.storage request" });
+    }
+  } catch (error) {
+    reply({ ok: false, error: "browser storage refused the request: " + String(error?.message || error) });
   }
 }
 
@@ -4384,6 +4413,10 @@ window.addEventListener("message", (event) => {
     // A pass can be stamped by the load that just lost a token race. Ask the current artifact
     // document to run the audit again instead of consuming the only pass for this cycle.
     if (msg.type === "lavish:layoutDiagnostics") postToFrame({ type: "lavish:requestLayoutDiagnostics" });
+    return;
+  }
+  if (msg.type === "lavish:storage") {
+    handleArtifactStorage(msg);
     return;
   }
   const messageSequence = ++artifactMessageSequence;

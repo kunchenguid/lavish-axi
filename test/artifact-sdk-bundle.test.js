@@ -1450,3 +1450,59 @@ test("snapshot truncation never splits a surrogate pair", () => {
   assert.equal(response.snapshot.isWellFormed(), true);
   assert.match(response.snapshot, /"x{79}"/);
 });
+
+test("lavish.storage settles each call from the chrome's answer to that exact request", async () => {
+  const sdk = bootSdk();
+  const lastRequest = () => sdk.posted.filter((entry) => entry.type === "lavish:storage").at(-1);
+  const answer = (fields) =>
+    sdk.sendChromeMessage({ type: "lavish:storageResult", request_id: lastRequest().request_id, ...fields });
+
+  let settled = false;
+  const write = sdk.api.storage.setItem("", 42).then(() => {
+    settled = true;
+  });
+  const request = lastRequest();
+  assert.deepEqual(
+    { op: request.op, name: request.name, value: request.value, token: request.artifact_load_token },
+    { op: "set", name: "", value: "42", token: "load-token" },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false, "a write is not reported as saved before the chrome confirms it");
+  // A reply carrying another document's request id never settles this one.
+  sdk.sendChromeMessage({ type: "lavish:storageResult", request_id: "other-doc:1", ok: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false);
+  answer({ ok: true, value: null });
+  await write;
+
+  const read = sdk.api.storage.getItem("theme");
+  answer({ ok: true, value: "light" });
+  assert.equal(await read, "light");
+
+  const missing = sdk.api.storage.getItem("absent");
+  answer({ ok: true, value: null });
+  assert.equal(await missing, null);
+
+  const refused = sdk.api.storage.setItem("theme", "dark");
+  answer({ ok: false, error: "browser storage refused the request: QuotaExceededError" });
+  await assert.rejects(refused, /QuotaExceededError/);
+
+  const removal = sdk.api.storage.removeItem("theme");
+  assert.equal(lastRequest().op, "remove");
+  answer({ ok: true, value: null });
+  assert.equal(await removal, undefined);
+});
+
+test("lavish.storage rejects a call the chrome never answers instead of hanging", async () => {
+  const sdk = bootSdk();
+  const read = sdk.api.storage.getItem("theme");
+  sdk.runTimersOf(5000);
+  await assert.rejects(read, /no answer from Lavish/);
+
+  const answered = sdk.api.storage.getItem("theme");
+  const request = sdk.posted.filter((entry) => entry.type === "lavish:storage").at(-1);
+  sdk.sendChromeMessage({ type: "lavish:storageResult", request_id: request.request_id, ok: true, value: "light" });
+  assert.equal(await answered, "light");
+  sdk.runTimersOf(5000);
+  assert.equal(await answered, "light");
+});
